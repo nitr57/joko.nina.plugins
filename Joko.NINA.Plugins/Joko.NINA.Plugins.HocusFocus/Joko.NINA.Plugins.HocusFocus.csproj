@@ -37,6 +37,7 @@
   -->
   <ItemGroup>
     <PackageReference Condition="!$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Linux)))"  Include="Microsoft.CodeAnalysis.Common" Version="4.2.0" />
+    <PackageReference Include="ILGPU" Version="1.5.3" />
     <PackageReference Include="OpenCvSharp4.Extensions" Version="4.11.0.20250507" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
     <PackageReference Include="System.Data.DataSetExtensions" Version="4.5.0" />
@@ -89,5 +90,6 @@
     <Exec Command="cp $(TargetDir)ScottPlot.dll $HOME/.local/share/NINA/Plugins/3.0.0/Hocus\ Focus/" />
     <Exec Command="cp $(TargetDir)MathNet.Numerics.dll $HOME/.local/share/NINA/Plugins/3.0.0/Hocus\ Focus/" />
     <Exec Command="cp $(TargetDir)KdTreeLib.dll $HOME/.local/share/NINA/Plugins/3.0.0/Hocus\ Focus/" />
+    <Exec Command="cp $(TargetDir)ILGPU*.dll $HOME/.local/share/NINA/Plugins/3.0.0/Hocus\ Focus/" />
   </Target>
 </Project>
