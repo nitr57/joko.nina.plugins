@@ -236,6 +236,7 @@ namespace NINA.Joko.Plugins.HocusFocus {
             ChooseAstapPathDiagCommand = new RelayCommand(ChooseAstapPathDiag);
             OptimizeStarDetectionCommand = new RelayCommand(OptimizeStarDetection);
             LaunchStarDetectionOptimizer = OptimizeStarDetection;
+            CreateStarDetectionOptimizer = BuildStarDetectionOptimizer;
             ExportStarDetectionSettingsCommand = new RelayCommand(() => StarDetectionSettingsIO.Export(StarDetectionOptions));
             ImportStarDetectionSettingsCommand = new AsyncRelayCommand(() => StarDetectionSettingsIO.ImportAsync(StarDetectionOptions, windowServiceFactory));
             // No canExecute predicate: CommunityToolkit commands do not requery on CommandManager.RequerySuggested,
@@ -247,11 +248,11 @@ namespace NINA.Joko.Plugins.HocusFocus {
         }
 
         /// <summary>
-        /// Builds the Star Detection Optimization Wizard with its real collaborators and shows it as a modal dialog.
-        /// The window resolves the wizard's content from the keyed DataTemplate (exported as a ResourceDictionary by
-        /// StarDetection/Optimization/DataTemplates.xaml). The VM is disposed when the window closes.
+        /// Builds the Star Detection Optimization Wizard VM with its real collaborators, without showing it.
+        /// <paramref name="confirm"/> answers the wizard's confirmations (title, message → agreed); null uses the
+        /// desktop's MyMessageBox. The caller owns the VM and must dispose it.
         /// </summary>
-        private void OptimizeStarDetection() {
+        private StarDetectionOptimizerWizardVM BuildStarDetectionOptimizer(Func<string, string, bool> confirm) {
             var autoFocusEngine = AutoFocusEngineFactory.Create();
 
             // Reuse the MEF-composed HocusFocus detector when present (no new manifest import needed). Fall back to a
@@ -266,7 +267,7 @@ namespace NINA.Joko.Plugins.HocusFocus {
                     AlglibAPI,
                     PerFilterStarDetection);
 
-            var vm = new StarDetectionOptimizerWizardVM(
+            return new StarDetectionOptimizerWizardVM(
                 profileService,
                 imageDataFactory,
                 imagingMediator,
@@ -274,7 +275,17 @@ namespace NINA.Joko.Plugins.HocusFocus {
                 filterWheelMediator,
                 focuserMediator,
                 autoFocusEngine,
-                detection);
+                detection,
+                confirm);
+        }
+
+        /// <summary>
+        /// Builds the Star Detection Optimization Wizard with its real collaborators and shows it as a modal dialog.
+        /// The window resolves the wizard's content from the keyed DataTemplate (exported as a ResourceDictionary by
+        /// StarDetection/Optimization/DataTemplates.xaml). The VM is disposed when the window closes.
+        /// </summary>
+        private void OptimizeStarDetection() {
+            var vm = BuildStarDetectionOptimizer(null);
 
             var windowService = windowServiceFactory.Create();
 
@@ -427,6 +438,14 @@ namespace NINA.Joko.Plugins.HocusFocus {
         /// the wizard's dependencies. May be null when no plugin instance has been constructed (e.g. unit tests).
         /// </summary>
         public static Action LaunchStarDetectionOptimizer { get; private set; }
+
+        /// <summary>
+        /// Builds the Star Detection Optimization Wizard VM without showing a window, for hosts that drive the
+        /// wizard through their own UI (e.g. a headless NINA driven by a web front end). The argument answers the
+        /// wizard's confirmations (title, message → agreed); null falls back to MyMessageBox. The caller owns the
+        /// returned VM and must dispose it. Null when no plugin instance has been constructed.
+        /// </summary>
+        public static Func<Func<string, string, bool>, StarDetectionOptimizerWizardVM> CreateStarDetectionOptimizer { get; private set; }
 
         /// <summary>
         /// Shared launcher for the per-filter "Copy Settings From" flow, mirroring

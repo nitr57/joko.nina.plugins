@@ -691,7 +691,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             IFilterWheelMediator filterWheelMediator,
             IFocuserMediator focuserMediator,
             IAutoFocusEngine autoFocusEngine,
-            IHocusFocusStarDetection detection)
+            IHocusFocusStarDetection detection,
+            Func<string, string, bool> confirm = null)
             : this(
                 profileService,
                 HocusFocusPlugin.StarDetectionOptions,
@@ -713,11 +714,13 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 // The Live sweep saves its frames under this persisted folder; seed + persist the picker from it.
                 autoFocusOptions: HocusFocusPlugin.AutoFocusOptions,
                 // Confirm rough focus with an OK/Cancel dialog when Start is clicked (the sweep centers on the current position).
-                confirmRoughFocus: () => MyMessageBox.Show(
+                confirmRoughFocus: () => Ask(
+                    confirm,
                     "The focus sweep is centered on the current focuser position. Is the telescope in focus?",
                     "Confirm in focus",
                     System.Windows.MessageBoxButton.OKCancel,
-                    System.Windows.MessageBoxResult.Cancel) == System.Windows.MessageBoxResult.OK,
+                    System.Windows.MessageBoxResult.Cancel,
+                    System.Windows.MessageBoxResult.OK),
                 // Live capture readouts: the actual filter and gain the sweep will expose with.
                 currentFilterName: () => ResolveSweepFilterName(profileService, filterWheelMediator),
                 currentGain: () => ResolveSweepGain(profileService, filterWheelMediator, cameraMediator),
@@ -771,19 +774,41 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 recordMeasuredInFocusHfr: hfr => HocusFocusPlugin.InFocusHfr?.Record(hfr, DateTime.UtcNow, "optimization wizard live sweep"),
                 // The summary already gave the reason and the button named the action, so this only has to cover what
                 // the click costs and what it commits to. Confirming at all is worth it because the search re-runs.
-                confirmReoptimizeAtBinning: (from, to) => MyMessageBox.Show(
+                confirmReoptimizeAtBinning: (from, to) => Ask(
+                    confirm,
                     DescribeReoptimizeAtBinning(from, to),
                     "Detection Binning",
                     System.Windows.MessageBoxButton.YesNo,
-                    System.Windows.MessageBoxResult.Yes) == System.Windows.MessageBoxResult.Yes,
+                    System.Windows.MessageBoxResult.Yes,
+                    System.Windows.MessageBoxResult.Yes),
                 // Unlike the binning re-run, this one takes new exposures and moves the focuser, so the dialog has to
                 // say so — the summary's copy and the button name the action, not its cost.
-                confirmCaptureNewSweep: (from, to) => MyMessageBox.Show(
+                confirmCaptureNewSweep: (from, to) => Ask(
+                    confirm,
                     DescribeCaptureNewSweep(from, to),
                     "Capture New Sweep",
                     System.Windows.MessageBoxButton.YesNo,
-                    System.Windows.MessageBoxResult.Yes) == System.Windows.MessageBoxResult.Yes) {
+                    System.Windows.MessageBoxResult.Yes,
+                    System.Windows.MessageBoxResult.Yes)) {
         }
+
+        /// <summary>
+        /// Asks one of the wizard's confirmations. With no <paramref name="confirm"/> this is the desktop's modal
+        /// MyMessageBox. A headless host (e.g. a web UI) passes <paramref name="confirm"/> instead, taking
+        /// (title, message) and returning whether the user agreed: a headless MyMessageBox cannot wait for an
+        /// answer and returns its default at once, which would silently cancel the Live sweep's focus
+        /// confirmation and move the focuser for Capture New Sweep without asking.
+        /// </summary>
+        private static bool Ask(
+            Func<string, string, bool> confirm,
+            string message,
+            string title,
+            System.Windows.MessageBoxButton button,
+            System.Windows.MessageBoxResult defaultResult,
+            System.Windows.MessageBoxResult affirmative) =>
+            confirm != null
+                ? confirm(title, message)
+                : MyMessageBox.Show(message, title, button, defaultResult) == affirmative;
 
         /// <summary>
         /// The "optimize again at a different detection binning" confirmation body.
