@@ -65,6 +65,7 @@
     <Compile Remove="Controls\IconizedText.cs" />
     <Compile Remove="StarDetection\Optimization\ClampWindowToWorkArea.cs" />
     <Compile Remove="StarDetection\Optimization\Review\ReviewViewportHostBase.cs" />
+    <Compile Remove="Controls\BoundedFunctionAnnotation.cs" />
     <ProjectReference Include="..\..\..\..\NINA.Plugin\NINA.Plugin.csproj" />
     <ProjectReference Include="..\..\..\..\System.Windows.Compat\System.Windows.Compat.csproj" />
     <PackageReference Include="System.Drawing.Common" Version="*" ExcludeAssets="all" />
