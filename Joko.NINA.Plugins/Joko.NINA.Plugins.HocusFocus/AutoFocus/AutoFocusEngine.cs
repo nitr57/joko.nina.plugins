@@ -1334,7 +1334,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     } else {
                         var exposureAnalysisTasks = new List<Task>();
                         foreach (var regionState in state.FocusRegionStates) {
-                            var analysisTask = Task.Run(async () => {
+                            var analysisTask = AnalysisLane.Run(async () => {
                                 var preparedExposure = await prepareExposureTask;
                                 await AnalyzeExposure(
                                     preparedExposure,
@@ -2663,7 +2663,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                         var cacheSource = new SavedDetectionCacheSource(Path.GetDirectoryName(savedFile.Path), savedFile.ImageNumber, savedFile.FrameNumber);
                         var singleFileAnalysisTasks = new List<Task>();
                         foreach (var regionState in state.FocusRegionStates) {
-                            var partialMeasurementTask = Task.Run(async () => {
+                            var partialMeasurementTask = AnalysisLane.Run(async () => {
                                 // Image is read-only during detection and is shared across region tasks, so awaiting
                                 // the same loadTask from each is safe.
                                 var loadedImage = await loadTask;

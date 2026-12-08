@@ -39,7 +39,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
         /// through this scheduler so that the total number of active threads is bounded.
         /// </summary>
         public static readonly TaskScheduler SharedScheduler =
-            new LimitedConcurrencyLevelTaskScheduler(Math.Max(1, Environment.ProcessorCount));
+            AnalysisLane.CreateScheduler();
 
         /// <summary>
         /// Resolves a caller-supplied parallelism knob to a concrete degree of parallelism, then
