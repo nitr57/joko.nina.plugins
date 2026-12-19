@@ -50,6 +50,21 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
 
     public static class CvImageUtility {
 
+        // PI 'N' Stars switches its optimizations off with this variable; declared first, BindPinsCfaLuminance logs it
+        private static readonly bool legacyImagePipelineRequested = Environment.GetEnvironmentVariable("PINS_LEGACY_IMAGE_PIPELINE") == "1";
+
+        // PI 'N' Stars ships NINA.Performance.Image.CfaLuminance, the luminance of ImageUtility.Debayer without its two
+        // RGB48 images. It is bound at runtime so the plugin keeps running on N.I.N.A. builds that lack it.
+        private static readonly Func<ushort[], int, int, SensorType, double, Mat> pinsCfaLuminance = BindPinsCfaLuminance();
+
+        /// <summary>
+        /// A/B switch that forces the N.I.N.A. debayer where PI 'N' Stars provides <c>CfaLuminance</c>. It starts out
+        /// set when PI 'N' Stars runs with its optimizations switched off (<c>PINS_LEGACY_IMAGE_PIPELINE=1</c>).
+        /// </summary>
+        internal static bool ForceUpstreamCfaLuminance { get; set; } = legacyImagePipelineRequested;
+
+        internal static bool PinsCfaLuminanceAvailable => pinsCfaLuminance != null;
+
         public static Mat ToOpenCVMat(ushort[] imageArray, int bpp, int width, int height) {
             var data = new Mat(new Size(width, height), MatType.CV_32F);
             var scalingRatio = (float)(1 << bpp);
@@ -66,27 +81,12 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
             return data;
         }
 
-        // PI 'N' Stars switches its optimizations off with this variable; declared first, BindPinsCfaLuminance logs it
-        private static readonly bool legacyImagePipelineRequested = Environment.GetEnvironmentVariable("PINS_LEGACY_IMAGE_PIPELINE") == "1";
-
-        // PI 'N' Stars ships NINA.Performance.Image.CfaLuminance, the luminance of ImageUtility.Debayer without its two
-        // RGB48 images. It is bound at runtime so the plugin keeps running on N.I.N.A. builds that lack it.
-        private static readonly Func<ushort[], int, int, SensorType, double, Mat> pinsCfaLuminance = BindPinsCfaLuminance();
-
-        /// <summary>
-        /// A/B switch that forces the N.I.N.A. debayer where PI 'N' Stars provides <c>CfaLuminance</c>. It starts out
-        /// set when PI 'N' Stars runs with its optimizations switched off (<c>PINS_LEGACY_IMAGE_PIPELINE=1</c>).
-        /// </summary>
-        internal static bool ForceUpstreamCfaLuminance { get; set; } = legacyImagePipelineRequested;
-
-        internal static bool PinsCfaLuminanceAvailable => pinsCfaLuminance != null;
-
         /// <summary>
         /// Debayers a 16-bit Bayer mosaic and returns its luminance as a CV_32F Mat scaled by 1 / 2^BitDepth, exactly
         /// <c>ToOpenCVMat(ImageUtility.Debayer(..., saveLumChannel: true).Data.Lum, ...)</c>. The mosaic is not changed;
         /// the caller owns the Mat.
         /// </summary>
-        public static Mat CfaLuminanceToOpenCVMat(ushort[] mosaic, NINA.Image.ImageData.ImageProperties props, SensorType bayerPattern) {
+        internal static Mat CfaLuminanceToOpenCVMat(ushort[] mosaic, NINA.Image.ImageData.ImageProperties props, SensorType bayerPattern) {
             if (pinsCfaLuminance != null && !ForceUpstreamCfaLuminance) {
                 // Multiplying by 2^-BitDepth is as exact as the division in ToOpenCVMat, so every sample is bit-identical
                 return pinsCfaLuminance(mosaic, props.Width, props.Height, bayerPattern, 1.0 / (1 << props.BitDepth));
