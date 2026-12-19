@@ -66,6 +66,57 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
             return data;
         }
 
+        // PI 'N' Stars switches its optimizations off with this variable; declared first, BindPinsCfaLuminance logs it
+        private static readonly bool legacyImagePipelineRequested = Environment.GetEnvironmentVariable("PINS_LEGACY_IMAGE_PIPELINE") == "1";
+
+        // PI 'N' Stars ships NINA.Performance.Image.CfaLuminance, the luminance of ImageUtility.Debayer without its two
+        // RGB48 images. It is bound at runtime so the plugin keeps running on N.I.N.A. builds that lack it.
+        private static readonly Func<ushort[], int, int, SensorType, double, Mat> pinsCfaLuminance = BindPinsCfaLuminance();
+
+        /// <summary>
+        /// A/B switch that forces the N.I.N.A. debayer where PI 'N' Stars provides <c>CfaLuminance</c>. It starts out
+        /// set when PI 'N' Stars runs with its optimizations switched off (<c>PINS_LEGACY_IMAGE_PIPELINE=1</c>).
+        /// </summary>
+        internal static bool ForceUpstreamCfaLuminance { get; set; } = legacyImagePipelineRequested;
+
+        internal static bool PinsCfaLuminanceAvailable => pinsCfaLuminance != null;
+
+        /// <summary>
+        /// Debayers a 16-bit Bayer mosaic and returns its luminance as a CV_32F Mat scaled by 1 / 2^BitDepth, exactly
+        /// <c>ToOpenCVMat(ImageUtility.Debayer(..., saveLumChannel: true).Data.Lum, ...)</c>. The mosaic is not changed;
+        /// the caller owns the Mat.
+        /// </summary>
+        public static Mat CfaLuminanceToOpenCVMat(ushort[] mosaic, NINA.Image.ImageData.ImageProperties props, SensorType bayerPattern) {
+            if (pinsCfaLuminance != null && !ForceUpstreamCfaLuminance) {
+                // Multiplying by 2^-BitDepth is as exact as the division in ToOpenCVMat, so every sample is bit-identical
+                return pinsCfaLuminance(mosaic, props.Width, props.Height, bayerPattern, 1.0 / (1 << props.BitDepth));
+            }
+
+            var bitmapSource = NINA.Image.ImageAnalysis.ImageUtility.CreateSourceFromArray(new NINA.Image.ImageData.ImageArray(mosaic), props, System.Windows.Media.PixelFormats.Gray16);
+            var debayeredImageData = NINA.Image.ImageAnalysis.ImageUtility.Debayer(bitmapSource, pf: System.Drawing.Imaging.PixelFormat.Format16bppGrayScale, saveColorChannels: false, saveLumChannel: true, bayerPattern: bayerPattern);
+            return ToOpenCVMat(debayeredImageData.Data.Lum, bpp: props.BitDepth, width: props.Width, height: props.Height);
+        }
+
+        private static Func<ushort[], int, int, SensorType, double, Mat> BindPinsCfaLuminance() {
+            try {
+                var createFloat = Type.GetType("NINA.Performance.Image.CfaLuminance, NINA.Performance")
+                    ?.GetMethod("CreateFloat", new[] { typeof(ushort[]), typeof(int), typeof(int), typeof(SensorType), typeof(double) });
+                if (createFloat == null) {
+                    return null;
+                }
+
+                var bound = createFloat.CreateDelegate<Func<ushort[], int, int, SensorType, double, Mat>>();
+                NINA.Core.Utility.Logger.Info(legacyImagePipelineRequested
+                    ? "Hocus Focus debayers CFA star detection sources with N.I.N.A., PINS_LEGACY_IMAGE_PIPELINE=1"
+                    : "Hocus Focus prepares CFA star detection sources with the PI 'N' Stars CfaLuminance");
+                return bound;
+            } catch (Exception e) {
+                // For example a CfaLuminance built against another OpenCvSharp than the plugin loaded
+                NINA.Core.Utility.Logger.Warning($"PI 'N' Stars CfaLuminance cannot be used, Hocus Focus debayers with N.I.N.A.: {e.Message}");
+                return null;
+            }
+        }
+
         public static Mat ConvolveGaussian(Mat src, Mat dst, int kernelSize, double sigma = -1.0d) {
             if (kernelSize < 3 || kernelSize % 2 == 0) {
                 throw new ArgumentException("kernelSize must be a positive odd number greater than 1", "kernelSize");

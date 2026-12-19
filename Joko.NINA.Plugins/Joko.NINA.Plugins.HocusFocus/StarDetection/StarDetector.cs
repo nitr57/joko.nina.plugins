@@ -28,9 +28,6 @@ using MultiStopWatch = NINA.Joko.Plugins.HocusFocus.Utility.MultiStopWatch;
 using System.IO;
 using System.Text;
 using System.Diagnostics;
-using NINA.Image.ImageAnalysis;
-using System.Windows.Media;
-using NINA.Image.ImageData;
 using NINA.Core.Utility.Notification;
 
 namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
@@ -320,7 +317,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
         /// used to perform inline; it is extracted so the optimizer's split path produces a byte-identical source
         /// image. The returned Mat is NOT tracked — the caller owns it.
         /// </summary>
-        private static Mat PrepareSrcImageFromRenderedImage(IRenderedImage image, StarDetectorParams p, out bool hotpixelFilteringApplied, out long? numHotpixels) {
+        internal static Mat PrepareSrcImageFromRenderedImage(IRenderedImage image, StarDetectorParams p, out bool hotpixelFilteringApplied, out long? numHotpixels) {
             var debayeredImage = image as IDebayeredImage;
             var cfaPath = debayeredImage != null && p.HotpixelFiltering && p.HotpixelThresholdingEnabled;
             hotpixelFilteringApplied = cfaPath;
@@ -354,10 +351,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
 
                 var threshold = (ushort)(p.HotpixelThreshold * (1 << props.BitDepth));
                 numHotpixels = HotpixelFiltering.CFAHotpixelFilter(rawImageData, debayeredImage.BayerPattern, threshold);
-                var bitmapSource = ImageUtility.CreateSourceFromArray(new ImageArray(rawImageDataCopy), props, PixelFormats.Gray16);
-                var debayeredImageData = ImageUtility.Debayer(bitmapSource, pf: System.Drawing.Imaging.PixelFormat.Format16bppGrayScale, saveColorChannels: false, saveLumChannel: true, bayerPattern: debayeredImage.BayerPattern);
-
-                prepared = CvImageUtility.ToOpenCVMat(debayeredImageData.Data.Lum, bpp: props.BitDepth, width: props.Width, height: props.Height);
+                prepared = CvImageUtility.CfaLuminanceToOpenCVMat(rawImageDataCopy, props, debayeredImage.BayerPattern);
             } else {
                 prepared = CvImageUtility.ToOpenCVMat(image);
             }
