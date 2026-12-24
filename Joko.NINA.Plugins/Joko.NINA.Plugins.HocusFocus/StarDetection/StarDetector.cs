@@ -626,9 +626,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                     Mat noiseReducedImage = scratch.NewMat();
                     if (hotpixelFilteringApplied || noiseReductionApplied || p.NoiseReductionRadius <= 0) {
                         // In this case, we've already applied hotpixel filtering, so no need to do it again. The structure map can start from here
-                        srcImage.CopyTo(noiseReducedImage);
+                        DetectionKernels.Copy(srcImage, noiseReducedImage);
                     } else {
-                        srcImage.CopyTo(noiseReducedImage);
+                        DetectionKernels.Copy(srcImage, noiseReducedImage);
                         metrics.HotpixelCount = ApplyHotpixelFilter(noiseReducedImage, p);
                     }
 
@@ -638,7 +638,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                     }
 
                     structureMap = scratch.NewMat();
-                    noiseReducedImage.CopyTo(structureMap);
+                    DetectionKernels.Copy(noiseReducedImage, structureMap);
                     var noiseReducedNoiseEstimateTask = Task.Run(() => {
                         var result = CvImageUtility.KappaSigmaNoiseEstimate(noiseReducedImage, clippingMultipler: p.NoiseClippingMultiplier);
                         var ksigmaTraceStructureMap = $"Structure Map K-Sigma Noise Estimate: {result.Sigma}, Background Mean: {result.BackgroundMean}, NumIterations={result.NumIterations}";

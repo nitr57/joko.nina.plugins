@@ -126,6 +126,31 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Utility {
             AssertSameBits(actual, expected);
         }
 
+        [Test]
+        public void Copy_MatchesCopyTo([ValueSource(nameof(Sizes))] Size size, [Values(MatType.CV_32F, MatType.CV_16U)] int type, [Values] bool fromAView) {
+            using var floats = CreateParent(size, Content.Camera);
+            using var parent = new Mat();
+            floats.ConvertTo(parent, type, type == MatType.CV_32F ? 1 : 65536);
+            using var view = ViewInto(parent, size);
+            using var continuous = view.Clone();
+            var source = fromAView ? view : continuous;
+
+            // Into an empty image, into one of another size and type, and into a view, whose surroundings must not change
+            using var created = new Mat();
+            using var replaced = new Mat(3, 5, MatType.CV_8UC3);
+            using var actualParent = new Mat(parent.Size(), type, new Scalar(7));
+            using var expectedParent = actualParent.Clone();
+            using var actualView = ViewInto(actualParent, size);
+            using var expectedView = ViewInto(expectedParent, size);
+            DetectionKernels.Copy(source, created);
+            DetectionKernels.Copy(source, replaced);
+            DetectionKernels.Copy(source, actualView);
+            source.CopyTo(expectedView);
+            AssertSameBits(created, continuous, "into an empty image:");
+            AssertSameBits(replaced, continuous, "into another size and type:");
+            AssertSameBits(actualParent, expectedParent, "into a view:");
+        }
+
         // With kernel size 131, a band needs more rows than the minimum of 128
         [Test]
         public void ConvolveGaussian_InPlace_MatchesReference(

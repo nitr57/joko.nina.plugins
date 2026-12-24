@@ -21,7 +21,7 @@ using System.Threading.Tasks;
 namespace NINA.Joko.Plugins.HocusFocus.Utility {
 
     /// <summary>
-    /// Helpers for the fast versions of the star detector's functions in <see cref="CvImageUtility"/> and
+    /// Helpers for the star detector and for the fast versions of its functions in <see cref="CvImageUtility"/> and
     /// <see cref="HotpixelFiltering"/>. They return the bits of the whole-image OpenCV calls, loops and sorts they replaced;
     /// only a median of zero or NaN can be encoded differently. DetectionKernelEquivalenceTests checks this against copies
     /// of the former code.
@@ -38,6 +38,20 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
         /// freed pixels would end the process.
         /// </summary>
         internal static Mat HoldPixels(Mat image) => new Mat(image, OpenCvSharp.Range.All);
+
+        /// <summary>
+        /// Does the same as <c>source.CopyTo(destination)</c>, with the rows in parallel.
+        /// </summary>
+        internal static unsafe void Copy(Mat source, Mat destination) {
+            destination.Create(source.Size(), source.Type());
+            long rowBytes = (long)source.Cols * source.ElemSize();
+            long sourceStep = source.Step();
+            long destinationStep = destination.Step();
+            var sourceData = source.DataPointer;
+            var destinationData = destination.DataPointer;
+            Parallel.For(0, source.Rows, Options, y =>
+                Buffer.MemoryCopy(sourceData + y * sourceStep, destinationData + y * destinationStep, rowBytes, rowBytes));
+        }
 
         /// <summary>
         /// Filters <paramref name="image"/> in place, in horizontal bands that run in parallel, with the result of one call
