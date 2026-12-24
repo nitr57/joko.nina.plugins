@@ -69,13 +69,16 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
             var data = new Mat(new Size(width, height), MatType.CV_32F);
             var scalingRatio = (float)(1 << bpp);
             unsafe {
-                var numPixels = width * height;
                 var dest = (float*)data.DataPointer;
                 fixed (ushort* src = imageArray) {
                     var srcPtr = src;
-                    for (int i = 0; i < numPixels; ++i) {
-                        *(dest++) = *(srcPtr++) / scalingRatio;
-                    }
+                    Parallel.For(0, height, DetectionKernels.Options, y => {
+                        var srcRow = srcPtr + (long)y * width;
+                        var destRow = dest + (long)y * width;
+                        for (int x = 0; x < width; ++x) {
+                            destRow[x] = srcRow[x] / scalingRatio;
+                        }
+                    });
                 }
             }
             return data;
@@ -133,7 +136,15 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
             }
 
             using (var normalizedKernel = Cv2.GetGaussianKernel(kernelSize, sigma, ktype: MatType.CV_64F)) {
-                Cv2.SepFilter2D(src, dst, src.Type(), normalizedKernel, normalizedKernel, borderType: BorderTypes.Reflect);
+                // The detector only blurs in place, so only that case runs in parallel
+                if (ReferenceEquals(src, dst)) {
+                    DetectionKernels.FilterBandsInPlace(src, halo: kernelSize / 2, minBandRows: 128, (window, firstRow, endRow) => {
+                        using var rows = window.RowRange(firstRow, endRow);
+                        Cv2.SepFilter2D(rows, rows, rows.Type(), normalizedKernel, normalizedKernel, borderType: BorderTypes.Reflect);
+                    });
+                } else {
+                    Cv2.SepFilter2D(src, dst, src.Type(), normalizedKernel, normalizedKernel, borderType: BorderTypes.Reflect);
+                }
             }
             return dst;
         }
@@ -430,18 +441,15 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                             }
                             p += rowStride;
                         }
-                    } else {
+                    } else if (!useLogHistogram) {
                         // Keep the hot path for computing statistics without bounds fast
+                        DetectionKernels.AddToHistogram(p, stride: image.Width, width, height, histogram, numBuckets);
+                        numPixels = height * width;
+                    } else {
                         for (int row = 0; row < height; ++row) {
                             for (int col = 0; col < width; ++col) {
-                                var pixelValue = (double)*(p++);
-                                int bucketIndex;
-                                if (useLogHistogram) {
-                                    var logValue = Math.Log(pixelValue);
-                                    bucketIndex = (int)Math.Ceiling((logValue - firstLogValue) / logBucketSize);
-                                } else {
-                                    bucketIndex = (int)Math.Floor(pixelValue * numBuckets);
-                                }
+                                var logValue = Math.Log(*(p++));
+                                int bucketIndex = (int)Math.Ceiling((logValue - firstLogValue) / logBucketSize);
                                 if (bucketIndex < 0) bucketIndex = 0;
                                 if (bucketIndex >= numBuckets) bucketIndex = numBuckets - 1;
                                 ++histogram[bucketIndex];
@@ -628,8 +636,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                 throw new ArgumentException("Only CV_32F supported");
             }
 
-            using (var backgroundMaskMat = new Mat()) {
-                int numPixels = image.Rows * image.Cols;
+            using (var pixels = DetectionKernels.HoldPixels(image)) {
                 var threshold = float.MaxValue;
                 var lastSigma = 1.0d;
                 var lastBackgroundMean = 1.0d;
@@ -640,11 +647,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                     // frames can carry exact-zero borders that would otherwise bias the initial mean/σ
                     // (accuracy analysis F13). threshold starts at float.MaxValue, so iteration 0 keeps
                     // every positive finite pixel.
-                    Cv2.InRange(image, float.Epsilon, threshold - float.Epsilon, backgroundMaskMat);
-
-                    Cv2.MeanStdDev(image, out var meanScalar, out var sigmaScalar, backgroundMaskMat);
-                    var sigma = sigmaScalar.ToDouble();
-                    var mean = meanScalar.ToDouble();
+                    var (mean, sigma) = DetectionKernels.MeanStdDevInRange(pixels, float.Epsilon, threshold - float.Epsilon);
                     if (++numIterations > 1) {
                         // NOTE: PixInsight treats this as an absolute difference rather than a percent change. That makes it faster, but less accurate
                         var sigmaConvergenceError = Math.Abs(sigma - lastSigma);
@@ -724,18 +727,18 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                 throw new ArgumentException("blockSize must be positive", nameof(blockSize));
             }
 
-            int width = image.Cols;
-            int height = image.Rows;
+            using var pixels = DetectionKernels.HoldPixels(image);
+            int width = pixels.Cols;
+            int height = pixels.Rows;
             int gridCols = (width + blockSize - 1) / blockSize;
             int gridRows = (height + blockSize - 1) / blockSize;
             var median = new float[gridRows * gridCols];
             var sigma = new float[gridRows * gridCols];
-            IntPtr dataPtr = image.Data;
-            long step = image.Step();
+            IntPtr dataPtr = pixels.Data;
+            long step = pixels.Step();
 
-            Parallel.For(0, gridRows, blockRow => {
+            Parallel.For(0, gridRows, DetectionKernels.Options, blockRow => {
                 var buf = new float[blockSize * blockSize];
-                var dev = new float[blockSize * blockSize];
                 int y0 = blockRow * blockSize;
                 int y1 = Math.Min(y0 + blockSize, height);
                 for (int blockCol = 0; blockCol < gridCols; ++blockCol) {
@@ -753,13 +756,11 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                         }
                     }
 
-                    Array.Sort(buf, 0, count);
-                    float med = buf[count >> 1];
+                    float med = DetectionKernels.OrderStatistic(buf, count, count >> 1);
                     for (int i = 0; i < count; ++i) {
-                        dev[i] = Math.Abs(buf[i] - med);
+                        buf[i] = Math.Abs(buf[i] - med);
                     }
-                    Array.Sort(dev, 0, count);
-                    float sig = (float)(dev[count >> 1] * MadToSigma);
+                    float sig = (float)(DetectionKernels.OrderStatistic(buf, count, count >> 1) * MadToSigma);
                     if (sig < sigmaFloor) {
                         sig = sigmaFloor;
                     }
