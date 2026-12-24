@@ -9,6 +9,7 @@ using OpenCvSharp;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
@@ -21,7 +22,8 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
     /// The CFA branch of <c>StarDetector.PrepareSrcImageFromRenderedImage</c> on PI 'N' Stars, where
     /// <c>NINA.Performance.Image.CfaLuminance</c> replaces the second <c>ImageUtility.Debayer</c>, against the upstream
     /// path forced through <see cref="CvImageUtility.ForceUpstreamCfaLuminance"/>. The prepared source must match bit
-    /// for bit, and so must every detection result. Ignored where <c>NINA.Performance</c> is not loaded (N.I.N.A.).
+    /// for bit, and so must every detection result. Ignored where <c>NINA.Performance</c> does not exist (N.I.N.A.).
+    /// Where it exists, all tests fail if the plugin does not find <c>CfaLuminance</c>.
     /// </summary>
     [TestFixture]
     [NonParallelizable]
@@ -39,9 +41,13 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
 
         [OneTimeSetUp]
         public void RequirePinsCfaLuminance() {
-            if (!CvImageUtility.PinsCfaLuminanceAvailable) {
-                Assert.Ignore("NINA.Performance.Image.CfaLuminance is not loaded; it exists only in PI 'N' Stars");
+            // Loaded without the plugin's own lookup, so that a mistake in that lookup fails the tests instead of skipping them
+            try {
+                Assembly.Load("NINA.Performance");
+            } catch (FileNotFoundException) {
+                Assert.Ignore("NINA.Performance does not exist here; it is part of PI 'N' Stars");
             }
+            Assert.That(CvImageUtility.PinsCfaLuminanceAvailable, Is.True, "the plugin finds NINA.Performance.Image.CfaLuminance.CreateFloat");
         }
 
         private bool switchBeforeTest;

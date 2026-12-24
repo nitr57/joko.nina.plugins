@@ -127,6 +127,17 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Utility {
         }
 
         [Test]
+        public void HoldPixels_KeepsThePixelsOfADisposedImage() {
+            var image = CreateImage(new Size(13, 17), Content.Camera);
+            using var expected = image.Clone();
+            using var held = DetectionKernels.HoldPixels(image);
+            image.Dispose();
+            // If nothing held the pixels, Dispose would free them, and the next image of this size would take their memory
+            using var other = new Mat(expected.Size(), expected.Type(), Scalar.All(1));
+            AssertSameBits(held, expected);
+        }
+
+        [Test]
         public void Copy_MatchesCopyTo([ValueSource(nameof(Sizes))] Size size, [Values(MatType.CV_32F, MatType.CV_16U)] int type, [Values] bool fromAView) {
             using var floats = CreateParent(size, Content.Camera);
             using var parent = new Mat();
@@ -256,12 +267,22 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Utility {
             AssertSameNoise(view);
         }
 
+        [Test]
+        public void KappaSigmaNoiseEstimate_LimitOnAPixelValue_MatchesReference() {
+            // 90 pixels of 600 counts and 10 of 700 have a mean of 610 and a sigma of 30. With a clipping multiplier of 3,
+            // the upper limit is exactly 700, and those pixels still count.
+            using var image = new Mat(10, 10, MatType.CV_32F, new Scalar(600 / 65536.0));
+            using var brighterRow = image.Row(0);
+            brighterRow.SetTo(new Scalar(700 / 65536.0));
+            AssertSameNoise(image);
+        }
+
         private static void AssertSameNoise(Mat image) {
-            foreach (var (clippingMultiplier, allowedError, maxIterations) in new[] { (4.0, 0.00001, 5), (1.5, 0.0, 5), (3.0, 0.0, 1) }) {
+            foreach (var (clippingMultiplier, allowedError, maxIterations) in new[] { (4.0, 0.00001, 5), (3.0, 0.00001, 5), (1.5, 0.0, 5), (3.0, 0.0, 1) }) {
                 var actual = CvImageUtility.KappaSigmaNoiseEstimate(image, clippingMultiplier, allowedError, maxIterations);
                 var expected = ReferenceDetectionKernels.KappaSigmaNoiseEstimate(image, clippingMultiplier, allowedError, maxIterations);
                 Assert.That((actual.Sigma, actual.BackgroundMean, actual.NumIterations), Is.EqualTo((expected.Sigma, expected.BackgroundMean, expected.NumIterations)),
-                    $"clipping multiplier {clippingMultiplier}");
+                    $"clipping multiplier {clippingMultiplier}, {maxIterations} iterations");
             }
         }
 
