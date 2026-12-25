@@ -11,9 +11,14 @@
 #endregion "copyright"
 
 using NINA.Joko.Plugins.HocusFocus.Interfaces;
+using NINA.Joko.Plugins.HocusFocus.StarDetection;
+using NINA.Joko.Plugins.HocusFocus.Utility;
 using NUnit.Framework;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenCvSharp;
 
@@ -107,6 +112,32 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
                         $"Concurrent run #{i} signature differs from the sequential reference — shared-state regression.");
                 }
             });
+        }
+
+        /// <summary>
+        /// The shared scheduler limits the threads of a detection, and in pins it has threads of its own. On the thread
+        /// pool, the fits of a full frame let other work wait, for example the frames of the internal guider.
+        /// </summary>
+        [Test]
+        public async Task Detect_FitsThePsfModelsOnTheSharedScheduler() {
+            var alglib = DispatchProxy.Create<IAlglibAPI, SchedulerRecorder>();
+            using var field = StarDetectorEquivalence.BuildSmallField();
+
+            var result = await new StarDetector(alglib).Detect(field, new StarDetectorParams { ModelPSF = true }, null, CancellationToken.None);
+
+            Assert.That(result.DetectedStars.Count(star => star.PSF != null), Is.GreaterThan(0));
+            Assert.That(((SchedulerRecorder)(object)alglib).Used.Distinct(), Is.EqualTo(new[] { ParallelExecution.SharedScheduler }));
+        }
+
+        public class SchedulerRecorder : DispatchProxy {
+            private readonly AlglibAPI alglib = new AlglibAPI();
+
+            public ConcurrentBag<TaskScheduler> Used { get; } = new ConcurrentBag<TaskScheduler>();
+
+            protected override object Invoke(MethodInfo method, object[] args) {
+                Used.Add(TaskScheduler.Current);
+                return method.Invoke(alglib, args);
+            }
         }
 
         [Test]

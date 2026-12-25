@@ -459,8 +459,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
         /// </summary>
         public HocusFocusStarDetectorResult GateAndMeasure(DetectionContext ctx, StarDetectorParams p, CancellationToken token) {
             // The late stage is synchronous except for the optional PSF fit, which is OFF for every cache user
-            // (AF/optimize set ModelPSF=false). When PSF IS on this blocks on the PSF tasks (Task.Run-based, no
-            // captured sync context), which is acceptable for this non-hot, non-cached usage.
+            // (AF/optimize set ModelPSF=false). When PSF IS on this blocks on the PSF tasks (no captured sync context),
+            // which is acceptable for this non-hot, non-cached usage. They run on the shared scheduler, so the caller
+            // must not be one of its threads then.
             return GateAndMeasureInternal(ctx, p, progress: null, token).GetAwaiter().GetResult();
         }
 
@@ -990,7 +991,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
             Logger.Debug($"Modeling PSFs using a parallel partition size of {p.PSFParallelPartitionSize} and a pixel scale of {p.PixelScale} arcsec/pixel");
             var partitions = p.PSFParallelPartitionSize > 0 ? stars.Partition(p.PSFParallelPartitionSize) : new List<IEnumerable<Star>>() { stars };
             foreach (var detectedStarsPartition in partitions) {
-                var psfPartitionTask = Task.Run(() => {
+                // Not with Task.Run: a thread pool full of fits lets everything else that needs it wait, for example
+                // the frames of the internal guider in pins. There, the shared scheduler has threads of its own.
+                var psfPartitionTask = Task.Factory.StartNew(() => {
                     foreach (var detectedStar in detectedStarsPartition) {
                         ct.ThrowIfCancellationRequested();
 
@@ -1020,12 +1023,12 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                         if (psfAccepted) {
                             detectedStar.PSF = psf;
                         } else {
-                            // ModelPSF runs across multiple parallel Task.Run partitions, so this counter must
+                            // ModelPSF runs across multiple parallel partitions, so this counter must
                             // be incremented atomically rather than with a plain ++ (pre-existing data race).
                             metrics.IncrementPsfFitFailed();
                         }
                     }
-                }, ct);
+                }, ct, TaskCreationOptions.DenyChildAttach, ParallelExecution.SharedScheduler);
                 allTasks.Add(psfPartitionTask);
             }
 
@@ -1336,7 +1339,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                 var basePtr = (byte*)srcImage.DataPointer;
                 long step = srcImage.Step();
                 var threshold = saturationThreshold;
-                Parallel.ForEach(Partitioner.Create(0, height), () => 0L, (range, _, local) => {
+                Parallel.ForEach(Partitioner.Create(0, height), DetectionKernels.Options, () => 0L, (range, _, local) => {
                     for (int y = range.Item1; y < range.Item2; ++y) {
                         var row = (float*)(basePtr + y * step);
                         for (int x = 0; x < width; ++x) {
