@@ -717,6 +717,16 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
         /// caller's responsibility (bilinear <c>Cv2.Resize</c>).
         /// </summary>
         public static LocalBackgroundGrid ComputeLocalBackgroundGrid(Mat image, int blockSize, float sigmaFloor) {
+            return ComputeLocalBackgroundGrid(image, blockSize, sigmaFloor, parallel: true);
+        }
+
+        // This grid already runs in a background task alongside the wavelet. Finish it there
+        // without queuing behind other regions on the shared analysis scheduler.
+        internal static LocalBackgroundGrid ComputeNoiseGrid(Mat image, int blockSize, float sigmaFloor) {
+            return ComputeLocalBackgroundGrid(image, blockSize, sigmaFloor, parallel: false);
+        }
+
+        private static LocalBackgroundGrid ComputeLocalBackgroundGrid(Mat image, int blockSize, float sigmaFloor, bool parallel) {
             if (image == null) {
                 throw new ArgumentNullException(nameof(image));
             }
@@ -737,7 +747,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
             IntPtr dataPtr = pixels.Data;
             long step = pixels.Step();
 
-            Parallel.For(0, gridRows, DetectionKernels.Options, blockRow => {
+            void ComputeRow(int blockRow) {
                 var buf = new float[blockSize * blockSize];
                 int y0 = blockRow * blockSize;
                 int y1 = Math.Min(y0 + blockSize, height);
@@ -769,7 +779,15 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                     median[gi] = med;
                     sigma[gi] = sig;
                 }
-            });
+            }
+
+            if (parallel) {
+                Parallel.For(0, gridRows, DetectionKernels.Options, ComputeRow);
+            } else {
+                for (int row = 0; row < gridRows; ++row) {
+                    ComputeRow(row);
+                }
+            }
 
             return new LocalBackgroundGrid(gridRows, gridCols, blockSize, median, sigma);
         }

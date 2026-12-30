@@ -15,6 +15,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
 
@@ -143,17 +144,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
             const int width = StarDetectorEquivalence.SmallFieldWidth;
             const int height = StarDetectorEquivalence.SmallFieldHeight;
             var image = Debayered(BayerStarField(pattern), width, height, bitDepth: 16, pattern);
-            var third = 1.0 / 3.0;
-            var regions = new[] {
-                StarDetectionRegion.Full,
-                new StarDetectionRegion(new RatioRect(third, third, third, third), index: 1),
-                new StarDetectionRegion(new RatioRect(0, 0, third, third), index: 2),
-                new StarDetectionRegion(new RatioRect(1 - third, 0, third, third), index: 3),
-                new StarDetectionRegion(new RatioRect(0, 1 - third, third, third), index: 4),
-                new StarDetectionRegion(new RatioRect(1 - third, 1 - third, third, third), index: 5)
-            };
-
-            foreach (var region in regions) {
+            foreach (var region in InspectorRegions()) {
                 CvImageUtility.ForceUpstreamCfaLuminance = true;
                 var upstream = ExactSignature(Detect(image, region));
                 CvImageUtility.ForceUpstreamCfaLuminance = false;
@@ -162,6 +153,46 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
                 Assert.That(upstream, Does.Not.StartWith("count=0"), $"region {region.Index} finds stars");
                 Assert.That(pins, Is.EqualTo(upstream), $"region {region.Index}");
             }
+        }
+
+        [TestCase(6, false)]
+        [TestCase(7, true)]
+        public async Task FourFrameReplay_MatchesSequentialDetection(int regionCount, bool modelPsf) {
+            var images = Enumerable.Range(0, 4).Select(_ => Debayered(BayerStarField(SensorType.RGGB),
+                StarDetectorEquivalence.SmallFieldWidth, StarDetectorEquivalence.SmallFieldHeight, 16, SensorType.RGGB)).ToArray();
+            var sensor = new StarDetectionRegion(new RatioRect(0, 0, 1, 1), index: 6);
+            var regions = InspectorRegions().Append(sensor).Take(regionCount).ToArray();
+
+            async Task<string> Measure(IRenderedImage image, StarDetectionRegion region) {
+                var p = StarDetectorEquivalence.StandardParams();
+                p.Region = region;
+                p.ModelPSF = modelPsf;
+                return ExactSignature(await new StarDetector(new AlglibAPI()).Detect(image, p, null, CancellationToken.None));
+            }
+
+            var expected = new List<string>();
+            foreach (var region in regions) {
+                expected.Add(await Measure(images[0], region));
+            }
+
+            var tasks = images.SelectMany(image => regions.Select(region => Task.Factory.StartNew(
+                () => Measure(image, region), CancellationToken.None,
+                TaskCreationOptions.DenyChildAttach, ParallelExecution.SharedScheduler).Unwrap()));
+            var actual = await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.That(actual, Is.EqualTo(images.SelectMany(_ => expected)));
+        }
+
+        private static StarDetectionRegion[] InspectorRegions() {
+            var third = 1.0 / 3.0;
+            return new[] {
+                StarDetectionRegion.Full,
+                new StarDetectionRegion(new RatioRect(third, third, third, third), index: 1),
+                new StarDetectionRegion(new RatioRect(0, 0, third, third), index: 2),
+                new StarDetectionRegion(new RatioRect(1 - third, 0, third, third), index: 3),
+                new StarDetectionRegion(new RatioRect(0, 1 - third, third, third), index: 4),
+                new StarDetectionRegion(new RatioRect(1 - third, 1 - third, third, third), index: 5)
+            };
         }
 
         private static HocusFocusStarDetectorResult Detect(IRenderedImage image, StarDetectionRegion region) {

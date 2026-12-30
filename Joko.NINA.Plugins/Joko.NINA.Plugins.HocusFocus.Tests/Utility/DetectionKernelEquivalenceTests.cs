@@ -321,6 +321,30 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Utility {
             AssertSameGrid(view, blockSize: 32);
         }
 
+        [Test]
+        [NonParallelizable]
+        public async Task NoiseGrid_CompletesWhileAnalysisWorkersAreBusy() {
+            var scheduler = ParallelExecution.SharedScheduler;
+            using var busy = new CountdownEvent(scheduler.MaximumConcurrencyLevel);
+            using var release = new ManualResetEventSlim();
+            using var image = new Mat(256, 256, MatType.CV_32FC1, Scalar.All(0.1));
+            var workers = Enumerable.Range(0, busy.InitialCount).Select(_ => Task.Factory.StartNew(() => {
+                busy.Signal();
+                release.Wait(TimeSpan.FromSeconds(15));
+            }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, scheduler)).ToArray();
+
+            Task grid = Task.CompletedTask;
+            try {
+                Assert.That(busy.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                grid = Task.Factory.StartNew(() => CvImageUtility.ComputeNoiseGrid(image, 128, 0),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                await grid.WaitAsync(TimeSpan.FromSeconds(2));
+            } finally {
+                release.Set();
+                await Task.WhenAll(workers.Append(grid));
+            }
+        }
+
         private static void AssertSameGrid(Mat image, int blockSize) {
             foreach (float sigmaFloor in new[] { 0f, 1e-3f }) {
                 var actual = CvImageUtility.ComputeLocalBackgroundGrid(image, blockSize, sigmaFloor);
@@ -329,6 +353,10 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Utility {
                 // Compared as floats, not as bits: a median of zero may have the other sign
                 AssertSameValues(actual.Median, expected.Median, "median");
                 AssertSameValues(actual.Sigma, expected.Sigma, "sigma");
+
+                var noise = CvImageUtility.ComputeNoiseGrid(image, blockSize, sigmaFloor);
+                AssertSameValues(noise.Median, expected.Median, "noise grid median");
+                AssertSameValues(noise.Sigma, expected.Sigma, "noise grid sigma");
             }
         }
     }

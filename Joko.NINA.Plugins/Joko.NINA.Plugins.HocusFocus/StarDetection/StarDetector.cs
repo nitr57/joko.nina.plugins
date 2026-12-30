@@ -290,9 +290,16 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
             }
         }
 
+        // A replay queues several frames and creates a detector per region. Awaiting noise or PSF
+        // work frees a worker but keeps the full-size Mats alive. Bound those across detector instances.
+        private static readonly int RegionLimit = ParallelExecution.ResolveDegreeOfParallelism(3);
+        private static readonly SemaphoreSlim RegionSlots = new SemaphoreSlim(RegionLimit, RegionLimit);
+
         public async Task<HocusFocusStarDetectorResult> Detect(IRenderedImage image, StarDetectorParams p, IProgress<ApplicationStatus> progress, CancellationToken token) {
-            var resourceTracker = new ResourcesTracker();
+            await RegionSlots.WaitAsync(token);
+
             try {
+                using var resourceTracker = new ResourcesTracker();
                 var srcImage = resourceTracker.T(PrepareSrcImageFromRenderedImage(image, p, out var hotpixelFilteringApplied, out var numHotpixels));
                 var result = await DetectImpl(srcImage, resourceTracker, p, hotpixelFilteringApplied, progress, token);
                 if (numHotpixels.HasValue) {
@@ -304,8 +311,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                 Notification.ShowError("Could ont load the OpenCV library. If you have a Windows N SKU, install the Media Pack");
                 throw;
             } finally {
-                // Cleanup
-                resourceTracker.Dispose();
+                RegionSlots.Release();
                 progress?.Report(new ApplicationStatus() { });
             }
         }
@@ -651,7 +657,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                         // the source is disposed below. Null on the legacy path ⇒ bit-identical detection.
                         CvImageUtility.LocalBackgroundGrid sigmaGrid = null;
                         if (p.LocallyAdaptiveBinarization) {
-                            sigmaGrid = CvImageUtility.ComputeLocalBackgroundGrid(noiseReducedImage, Math.Max(1, p.AdaptiveNoiseBlockSize), AdaptiveBinarizationSigmaFloor);
+                            sigmaGrid = CvImageUtility.ComputeNoiseGrid(
+                                noiseReducedImage, Math.Max(1, p.AdaptiveNoiseBlockSize), AdaptiveBinarizationSigmaFloor);
                         }
 
                         noiseReducedImage.Dispose();
