@@ -10,10 +10,18 @@
 
 #endregion "copyright"
 
+using NINA.Image.Interfaces;
 using NINA.Joko.Plugins.HocusFocus.Interfaces;
+using NINA.Joko.Plugins.HocusFocus.StarDetection;
+using NINA.Joko.Plugins.HocusFocus.Utility;
+using NSubstitute;
 using NUnit.Framework;
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenCvSharp;
 
@@ -107,6 +115,113 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
                         $"Concurrent run #{i} signature differs from the sequential reference — shared-state regression.");
                 }
             });
+        }
+
+        /// <summary>
+        /// The shared scheduler limits the threads of a detection, and in pins it has threads of its own. On the thread
+        /// pool, the fits of a full frame let other work wait, for example the frames of the internal guider.
+        /// </summary>
+        [Test]
+        public async Task Detect_FitsThePsfModelsOnTheSharedScheduler() {
+            var alglib = DispatchProxy.Create<IAlglibAPI, SchedulerRecorder>();
+            using var field = StarDetectorEquivalence.BuildSmallField();
+
+            var result = await new StarDetector(alglib).Detect(field, new StarDetectorParams { ModelPSF = true }, null, CancellationToken.None);
+
+            Assert.That(result.DetectedStars.Count(star => star.PSF != null), Is.GreaterThan(0));
+            Assert.That(((SchedulerRecorder)(object)alglib).Used.Distinct(), Is.EqualTo(new[] { ParallelExecution.SharedScheduler }));
+        }
+
+        [Test]
+        [NonParallelizable]
+        public async Task Detect_BoundsImagePreparationAcrossInstancesAndCancelsWaiters() {
+            int limit = Math.Min(3, ParallelExecution.SharedScheduler.MaximumConcurrencyLevel);
+            using var entered = new CountdownEvent(limit);
+            using var release = new ManualResetEventSlim();
+            using var cancellation = new CancellationTokenSource();
+            var timeout = TimeSpan.FromSeconds(10);
+            var busy = Substitute.For<IRenderedImage>();
+            busy.RawImageData.Returns<IImageData>(_ => {
+                entered.Signal();
+                release.Wait(timeout);
+                throw new InvalidOperationException("Simulated conversion failure");
+            });
+
+            Task Detect(IRenderedImage image, CancellationToken token) {
+                return new StarDetector(new AlglibAPI()).Detect(image, new StarDetectorParams(), null, token);
+            }
+
+            var active = Enumerable.Range(0, limit).Select(_ => Task.Factory.StartNew(
+                () => Detect(busy, CancellationToken.None), CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap()).ToArray();
+
+            try {
+                Assert.That(entered.Wait(timeout), Is.True);
+                var waiting = Substitute.For<IRenderedImage>();
+                var pending = Detect(waiting, cancellation.Token);
+                Assert.That(pending.IsCompleted, Is.False);
+                cancellation.Cancel();
+                Assert.CatchAsync<OperationCanceledException>(async () => await pending.WaitAsync(timeout));
+                _ = waiting.DidNotReceive().RawImageData;
+            } finally {
+                release.Set();
+                try {
+                    await Task.WhenAll(active).WaitAsync(timeout);
+                } catch (InvalidOperationException) {
+                    // Each conversion deliberately fails after the wait.
+                }
+            }
+
+            foreach (var task in active) {
+                Assert.That(task.Exception?.InnerException, Is.TypeOf<InvalidOperationException>());
+            }
+
+            // A failed conversion must give its slot back to the next detector.
+            var retry = Substitute.For<IRenderedImage>();
+            retry.RawImageData.Returns<IImageData>(_ => throw new InvalidOperationException("Retry"));
+            Assert.ThrowsAsync<InvalidOperationException>(async () => await Detect(retry, CancellationToken.None).WaitAsync(timeout));
+            _ = retry.Received().RawImageData;
+        }
+
+        [Test]
+        public async Task Detect_CancellationWaitsForRunningPsfFits() {
+            using var field = StarDetectorEquivalence.BuildSmallField();
+            using var cancellation = new CancellationTokenSource();
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timeout = TimeSpan.FromSeconds(10);
+            var alglib = DispatchProxy.Create<IAlglibAPI, SchedulerRecorder>();
+            ((SchedulerRecorder)(object)alglib).BeforeCall = () => {
+                entered.TrySetResult();
+                release.Wait(timeout);
+            };
+
+            var detection = new StarDetector(alglib).Detect(field,
+                new StarDetectorParams { ModelPSF = true, PSFParallelPartitionSize = 1 }, null, cancellation.Token);
+
+            try {
+                await entered.Task.WaitAsync(timeout);
+                cancellation.Cancel();
+                Assert.That(await Task.WhenAny(detection, Task.Delay(200)), Is.Not.SameAs(detection));
+            } finally {
+                release.Set();
+            }
+
+            Assert.CatchAsync<OperationCanceledException>(async () => await detection.WaitAsync(timeout));
+        }
+
+        public class SchedulerRecorder : DispatchProxy {
+            private readonly AlglibAPI alglib = new AlglibAPI();
+
+            public Action BeforeCall { get; set; }
+
+            public ConcurrentBag<TaskScheduler> Used { get; } = new ConcurrentBag<TaskScheduler>();
+
+            protected override object Invoke(MethodInfo method, object[] args) {
+                Used.Add(TaskScheduler.Current);
+                BeforeCall?.Invoke();
+                return method.Invoke(alglib, args);
+            }
         }
 
         [Test]

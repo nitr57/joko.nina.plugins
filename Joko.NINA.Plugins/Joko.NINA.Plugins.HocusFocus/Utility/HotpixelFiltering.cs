@@ -17,7 +17,10 @@ using OpenCvSharp;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
+using System.Runtime.Intrinsics;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace NINA.Joko.Plugins.HocusFocus.Utility {
@@ -56,19 +59,22 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
         }
 
         public static long HotpixelFilterWithThresholding(Mat m, double threshold) {
-            using (var blurred = new Mat())
-            using (var diff = new Mat()) {
-                long numHotpixels;
-                Cv2.MedianBlur(m, blurred, 3);
-                Cv2.Absdiff(m, blurred, diff);
-                using (var mask = new Mat()) {
-                    Cv2.Threshold(diff, mask, threshold, 1.0, ThresholdTypes.Binary);
-                    numHotpixels = Cv2.CountNonZero(mask);
-                    mask.ConvertTo(mask, MatType.CV_8UC1, 255);
-                    Cv2.CopyTo(blurred, m, mask);
-                    return numHotpixels;
-                }
-            }
+            long numHotpixels = 0;
+            // Bands of few rows keep the temporary images in the CPU cache
+            DetectionKernels.FilterBandsInPlace(m, halo: 1, minBandRows: 16, (window, firstRow, endRow) => {
+                // MedianBlur does not read past a view, so it gets the whole window
+                using var blurredWindow = new Mat();
+                Cv2.MedianBlur(window, blurredWindow, 3);
+                using var blurred = blurredWindow.RowRange(firstRow, endRow);
+                using var rows = window.RowRange(firstRow, endRow);
+                using var diff = new Mat();
+                Cv2.Absdiff(rows, blurred, diff);
+                using var mask = new Mat();
+                Cv2.Compare(diff, threshold, mask, CmpType.GT);
+                Interlocked.Add(ref numHotpixels, Cv2.CountNonZero(mask));
+                Cv2.CopyTo(blurred, rows, mask);
+            });
+            return numHotpixels;
         }
 
         public static long CFAHotpixelFilter(RawImageData imageData, SensorType bayerPattern, ushort threshold) {
@@ -112,6 +118,10 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                 }
 
                 for (int x = 0; x < imageData.Width; ++x) {
+                    if (x == 2 && y >= 2 && y < imageData.Height - 2) {
+                        // Skips an even number of pixels, so useAdjacent stays valid
+                        x += FilterInteriorPixels(imageData, x: x, y: y, useAdjacent: useAdjacent, threshold: threshold, ref numHotpixels);
+                    }
                     if (ApplyHotpixelFilter(imageData, x: x, y: y, useAdjacent: useAdjacent, threshold: intThreshold)) {
                         ++numHotpixels;
                     }
@@ -119,6 +129,44 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
                 }
             }
             return numHotpixels;
+        }
+
+        /// <summary>
+        /// Does the same as <see cref="ApplyHotpixelFilter"/> for the pixels of row <paramref name="y"/> from
+        /// <paramref name="x"/> on, eight at a time, and stops at least two pixels before the right edge. The caller must keep
+        /// x and y at least two pixels away from the other edges, which are not checked. Eight at a time works in place,
+        /// because a pixel does not depend on the others in its row. The rows cannot run in parallel, because each one reads
+        /// the filtered rows above it.
+        /// </summary>
+        /// <param name="useAdjacent">Whether the pixel at <paramref name="x"/> has its neighbors at distance 1; it alternates from there.</param>
+        /// <returns>The number of processed pixels, a multiple of eight.</returns>
+        private static unsafe int FilterInteriorPixels(RawImageData imageData, int x, int y, bool useAdjacent, ushort threshold, ref long numHotpixels) {
+            int width = imageData.Width;
+            var thresholds = Vector128.Create(threshold);
+            // Selects every other lane: the pixels with their neighbors at distance 1
+            var adjacent = Vector128.Create(useAdjacent ? 0x0000FFFFu : 0xFFFF0000u).AsUInt16();
+            int processed = 0;
+            fixed (ushort* data = imageData.Data) {
+                var row = data + (long)y * width + x;
+                for (; x + processed + 8 <= width - 2; processed += 8) {
+                    var p = row + processed;
+                    var center = Vector128.Load(p);
+                    var topLeft = Vector128.ConditionalSelect(adjacent, Vector128.Load(p - width - 1), Vector128.Load(p - 2 * width - 2));
+                    var topRight = Vector128.ConditionalSelect(adjacent, Vector128.Load(p - width + 1), Vector128.Load(p - 2 * width + 2));
+                    var bottomLeft = Vector128.ConditionalSelect(adjacent, Vector128.Load(p + width - 1), Vector128.Load(p + 2 * width - 2));
+                    var bottomRight = Vector128.ConditionalSelect(adjacent, Vector128.Load(p + width + 1), Vector128.Load(p + 2 * width + 2));
+                    // Median_5
+                    var f = Vector128.Max(Vector128.Min(topLeft, topRight), Vector128.Min(bottomLeft, bottomRight));
+                    var g = Vector128.Min(Vector128.Max(topLeft, topRight), Vector128.Max(bottomLeft, bottomRight));
+                    var median = Vector128.Max(Vector128.Min(center, f), Vector128.Min(g, Vector128.Max(center, f)));
+                    var hot = Vector128.GreaterThanOrEqual(Vector128.Max(median, center) - Vector128.Min(median, center), thresholds);
+                    if (hot != Vector128<ushort>.Zero) {
+                        Vector128.ConditionalSelect(hot, median, center).Store(p);
+                        numHotpixels += BitOperations.PopCount(hot.ExtractMostSignificantBits());
+                    }
+                }
+            }
+            return processed;
         }
 
         private static ushort CalculateMedianPixel(RawImageData imageData, int x, int y, bool useAdjacent, ushort centerPixel) {

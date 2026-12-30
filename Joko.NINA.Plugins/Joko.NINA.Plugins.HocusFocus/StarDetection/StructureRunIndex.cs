@@ -10,6 +10,7 @@
 
 #endregion "copyright"
 
+using NINA.Joko.Plugins.HocusFocus.Utility;
 using OpenCvSharp;
 using System;
 using System.Collections.Generic;
@@ -63,7 +64,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
             var basePtr = (byte*)structureMap.DataPointer;
             long step = structureMap.Step();
 
-            Parallel.For(0, height, y => {
+            Parallel.For(0, height, DetectionKernels.Options, y => {
                 var runs = new List<Run>();
                 var row = (float*)(basePtr + y * step);
                 int x = 0;

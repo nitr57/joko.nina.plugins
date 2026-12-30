@@ -11,12 +11,10 @@
 #endregion "copyright"
 
 using NINA.Core.Enum;
-using NINA.Image.ImageAnalysis;
 using NINA.Image.Interfaces;
 using NINA.Profile.Interfaces;
 using OpenCvSharp;
 using System;
-using System.Windows.Media;
 
 namespace NINA.Joko.Plugins.HocusFocus.Utility {
 
@@ -133,11 +131,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Utility {
         }
 
         private static Mat DebayerToLuminance(IImageData imageData, SensorType bayerPattern) {
-            var props = imageData.Properties;
-            var bitmapSource = ImageUtility.CreateSourceFromArray(imageData.Data, props, PixelFormats.Gray16);
-            var lum = ImageUtility.Debayer(bitmapSource, pf: System.Drawing.Imaging.PixelFormat.Format16bppGrayScale,
-                saveColorChannels: false, saveLumChannel: true, bayerPattern: bayerPattern);
-            return CvImageUtility.ToOpenCVMat(lum.Data.Lum, bpp: props.BitDepth, width: props.Width, height: props.Height);
+            return CvImageUtility.CfaLuminanceToOpenCVMat(imageData.Data.FlatArray, imageData.Properties, bayerPattern);
         }
     }
 }

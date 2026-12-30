@@ -28,9 +28,6 @@ using MultiStopWatch = NINA.Joko.Plugins.HocusFocus.Utility.MultiStopWatch;
 using System.IO;
 using System.Text;
 using System.Diagnostics;
-using NINA.Image.ImageAnalysis;
-using System.Windows.Media;
-using NINA.Image.ImageData;
 using NINA.Core.Utility.Notification;
 
 namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
@@ -293,9 +290,16 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
             }
         }
 
+        // A replay queues several frames and creates a detector per region. Awaiting noise or PSF
+        // work frees a worker but keeps the full-size Mats alive. Bound those across detector instances.
+        private static readonly int RegionLimit = ParallelExecution.ResolveDegreeOfParallelism(3);
+        private static readonly SemaphoreSlim RegionSlots = new SemaphoreSlim(RegionLimit, RegionLimit);
+
         public async Task<HocusFocusStarDetectorResult> Detect(IRenderedImage image, StarDetectorParams p, IProgress<ApplicationStatus> progress, CancellationToken token) {
-            var resourceTracker = new ResourcesTracker();
+            await RegionSlots.WaitAsync(token);
+
             try {
+                using var resourceTracker = new ResourcesTracker();
                 var srcImage = resourceTracker.T(PrepareSrcImageFromRenderedImage(image, p, out var hotpixelFilteringApplied, out var numHotpixels));
                 var result = await DetectImpl(srcImage, resourceTracker, p, hotpixelFilteringApplied, progress, token);
                 if (numHotpixels.HasValue) {
@@ -307,8 +311,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                 Notification.ShowError("Could ont load the OpenCV library. If you have a Windows N SKU, install the Media Pack");
                 throw;
             } finally {
-                // Cleanup
-                resourceTracker.Dispose();
+                RegionSlots.Release();
                 progress?.Report(new ApplicationStatus() { });
             }
         }
@@ -320,7 +323,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
         /// used to perform inline; it is extracted so the optimizer's split path produces a byte-identical source
         /// image. The returned Mat is NOT tracked — the caller owns it.
         /// </summary>
-        private static Mat PrepareSrcImageFromRenderedImage(IRenderedImage image, StarDetectorParams p, out bool hotpixelFilteringApplied, out long? numHotpixels) {
+        internal static Mat PrepareSrcImageFromRenderedImage(IRenderedImage image, StarDetectorParams p, out bool hotpixelFilteringApplied, out long? numHotpixels) {
             var debayeredImage = image as IDebayeredImage;
             var cfaPath = debayeredImage != null && p.HotpixelFiltering && p.HotpixelThresholdingEnabled;
             hotpixelFilteringApplied = cfaPath;
@@ -354,10 +357,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
 
                 var threshold = (ushort)(p.HotpixelThreshold * (1 << props.BitDepth));
                 numHotpixels = HotpixelFiltering.CFAHotpixelFilter(rawImageData, debayeredImage.BayerPattern, threshold);
-                var bitmapSource = ImageUtility.CreateSourceFromArray(new ImageArray(rawImageDataCopy), props, PixelFormats.Gray16);
-                var debayeredImageData = ImageUtility.Debayer(bitmapSource, pf: System.Drawing.Imaging.PixelFormat.Format16bppGrayScale, saveColorChannels: false, saveLumChannel: true, bayerPattern: debayeredImage.BayerPattern);
-
-                prepared = CvImageUtility.ToOpenCVMat(debayeredImageData.Data.Lum, bpp: props.BitDepth, width: props.Width, height: props.Height);
+                prepared = CvImageUtility.CfaLuminanceToOpenCVMat(rawImageDataCopy, props, debayeredImage.BayerPattern);
             } else {
                 prepared = CvImageUtility.ToOpenCVMat(image);
             }
@@ -465,8 +465,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
         /// </summary>
         public HocusFocusStarDetectorResult GateAndMeasure(DetectionContext ctx, StarDetectorParams p, CancellationToken token) {
             // The late stage is synchronous except for the optional PSF fit, which is OFF for every cache user
-            // (AF/optimize set ModelPSF=false). When PSF IS on this blocks on the PSF tasks (Task.Run-based, no
-            // captured sync context), which is acceptable for this non-hot, non-cached usage.
+            // (AF/optimize set ModelPSF=false). When PSF IS on this blocks on the PSF tasks (no captured sync context),
+            // which is acceptable for this non-hot, non-cached usage. They run on the shared scheduler, so the caller
+            // must not be one of its threads then.
             return GateAndMeasureInternal(ctx, p, progress: null, token).GetAwaiter().GetResult();
         }
 
@@ -632,9 +633,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                     Mat noiseReducedImage = scratch.NewMat();
                     if (hotpixelFilteringApplied || noiseReductionApplied || p.NoiseReductionRadius <= 0) {
                         // In this case, we've already applied hotpixel filtering, so no need to do it again. The structure map can start from here
-                        srcImage.CopyTo(noiseReducedImage);
+                        DetectionKernels.Copy(srcImage, noiseReducedImage);
                     } else {
-                        srcImage.CopyTo(noiseReducedImage);
+                        DetectionKernels.Copy(srcImage, noiseReducedImage);
                         metrics.HotpixelCount = ApplyHotpixelFilter(noiseReducedImage, p);
                     }
 
@@ -644,7 +645,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                     }
 
                     structureMap = scratch.NewMat();
-                    noiseReducedImage.CopyTo(structureMap);
+                    DetectionKernels.Copy(noiseReducedImage, structureMap);
                     var noiseReducedNoiseEstimateTask = Task.Run(() => {
                         var result = CvImageUtility.KappaSigmaNoiseEstimate(noiseReducedImage, clippingMultipler: p.NoiseClippingMultiplier);
                         var ksigmaTraceStructureMap = $"Structure Map K-Sigma Noise Estimate: {result.Sigma}, Background Mean: {result.BackgroundMean}, NumIterations={result.NumIterations}";
@@ -656,7 +657,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                         // the source is disposed below. Null on the legacy path ⇒ bit-identical detection.
                         CvImageUtility.LocalBackgroundGrid sigmaGrid = null;
                         if (p.LocallyAdaptiveBinarization) {
-                            sigmaGrid = CvImageUtility.ComputeLocalBackgroundGrid(noiseReducedImage, Math.Max(1, p.AdaptiveNoiseBlockSize), AdaptiveBinarizationSigmaFloor);
+                            sigmaGrid = CvImageUtility.ComputeNoiseGrid(
+                                noiseReducedImage, Math.Max(1, p.AdaptiveNoiseBlockSize), AdaptiveBinarizationSigmaFloor);
                         }
 
                         noiseReducedImage.Dispose();
@@ -996,7 +998,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
             Logger.Debug($"Modeling PSFs using a parallel partition size of {p.PSFParallelPartitionSize} and a pixel scale of {p.PixelScale} arcsec/pixel");
             var partitions = p.PSFParallelPartitionSize > 0 ? stars.Partition(p.PSFParallelPartitionSize) : new List<IEnumerable<Star>>() { stars };
             foreach (var detectedStarsPartition in partitions) {
-                var psfPartitionTask = Task.Run(() => {
+                // Not with Task.Run: a thread pool full of fits lets everything else that needs it wait, for example
+                // the frames of the internal guider in pins. There, the shared scheduler has threads of its own.
+                var psfPartitionTask = Task.Factory.StartNew(() => {
                     foreach (var detectedStar in detectedStarsPartition) {
                         ct.ThrowIfCancellationRequested();
 
@@ -1026,19 +1030,19 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                         if (psfAccepted) {
                             detectedStar.PSF = psf;
                         } else {
-                            // ModelPSF runs across multiple parallel Task.Run partitions, so this counter must
+                            // ModelPSF runs across multiple parallel partitions, so this counter must
                             // be incremented atomically rather than with a plain ++ (pre-existing data race).
                             metrics.IncrementPsfFitFailed();
                         }
                     }
-                }, ct);
+                }, ct, TaskCreationOptions.DenyChildAttach, ParallelExecution.SharedScheduler);
                 allTasks.Add(psfPartitionTask);
             }
 
-            var tcs = new TaskCompletionSource();
-            using (ct.Register(() => tcs.SetCanceled(), useSynchronizationContext: false)) {
-                await Task.WhenAny(Task.WhenAll(allTasks), tcs.Task);
-            }
+            // Running fits still read srcImage after cancellation. Join them before the caller
+            // disposes the image, even if a fit ignored cancellation on its last star.
+            await Task.WhenAll(allTasks);
+            ct.ThrowIfCancellationRequested();
         }
 
         /// <summary>
@@ -1342,7 +1346,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                 var basePtr = (byte*)srcImage.DataPointer;
                 long step = srcImage.Step();
                 var threshold = saturationThreshold;
-                Parallel.ForEach(Partitioner.Create(0, height), () => 0L, (range, _, local) => {
+                Parallel.ForEach(Partitioner.Create(0, height), DetectionKernels.Options, () => 0L, (range, _, local) => {
                     for (int y = range.Item1; y < range.Item2; ++y) {
                         var row = (float*)(basePtr + y * step);
                         for (int x = 0; x < width; ++x) {
