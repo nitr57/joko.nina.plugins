@@ -1039,10 +1039,10 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection {
                 allTasks.Add(psfPartitionTask);
             }
 
-            var tcs = new TaskCompletionSource();
-            using (ct.Register(() => tcs.SetCanceled(), useSynchronizationContext: false)) {
-                await Task.WhenAny(Task.WhenAll(allTasks), tcs.Task);
-            }
+            // Running fits still read srcImage after cancellation. Join them before the caller
+            // disposes the image, even if a fit ignored cancellation on its last star.
+            await Task.WhenAll(allTasks);
+            ct.ThrowIfCancellationRequested();
         }
 
         /// <summary>

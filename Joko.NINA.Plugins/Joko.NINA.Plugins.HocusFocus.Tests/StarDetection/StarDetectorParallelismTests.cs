@@ -183,13 +183,43 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.StarDetection {
             _ = retry.Received().RawImageData;
         }
 
+        [Test]
+        public async Task Detect_CancellationWaitsForRunningPsfFits() {
+            using var field = StarDetectorEquivalence.BuildSmallField();
+            using var cancellation = new CancellationTokenSource();
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timeout = TimeSpan.FromSeconds(10);
+            var alglib = DispatchProxy.Create<IAlglibAPI, SchedulerRecorder>();
+            ((SchedulerRecorder)(object)alglib).BeforeCall = () => {
+                entered.TrySetResult();
+                release.Wait(timeout);
+            };
+
+            var detection = new StarDetector(alglib).Detect(field,
+                new StarDetectorParams { ModelPSF = true, PSFParallelPartitionSize = 1 }, null, cancellation.Token);
+
+            try {
+                await entered.Task.WaitAsync(timeout);
+                cancellation.Cancel();
+                Assert.That(await Task.WhenAny(detection, Task.Delay(200)), Is.Not.SameAs(detection));
+            } finally {
+                release.Set();
+            }
+
+            Assert.CatchAsync<OperationCanceledException>(async () => await detection.WaitAsync(timeout));
+        }
+
         public class SchedulerRecorder : DispatchProxy {
             private readonly AlglibAPI alglib = new AlglibAPI();
+
+            public Action BeforeCall { get; set; }
 
             public ConcurrentBag<TaskScheduler> Used { get; } = new ConcurrentBag<TaskScheduler>();
 
             protected override object Invoke(MethodInfo method, object[] args) {
                 Used.Add(TaskScheduler.Current);
+                BeforeCall?.Invoke();
                 return method.Invoke(alglib, args);
             }
         }
