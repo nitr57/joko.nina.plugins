@@ -417,9 +417,12 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     && Math.Abs(SeedSigmaFocus - BestSigmaFocus) < SigmaUnchangedTolerance) {
                     return $"{BestSigmaFocus:F2} (unchanged)";
                 }
+                if (!double.IsFinite(SeedSigmaFocus) || !double.IsFinite(BestSigmaFocus)) {
+                    return FormatSigmaTrajectory(new[] { SeedSigmaFocus, BestSigmaFocus });
+                }
+
                 var baseText = $"{SeedSigmaFocus:F2} → {BestSigmaFocus:F2}";
-                if (double.IsFinite(SeedSigmaFocus) && double.IsFinite(BestSigmaFocus)
-                    && SeedSigmaFocus > 1e-9 && BestSigmaFocus < SeedSigmaFocus) {
+                if (SeedSigmaFocus > 1e-9 && BestSigmaFocus < SeedSigmaFocus) {
                     var pct = (SeedSigmaFocus - BestSigmaFocus) / SeedSigmaFocus * 100.0;
                     return $"{baseText}  (~{pct:F0}% tighter)";
                 }
@@ -461,16 +464,16 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
 
         /// <summary>Arrow-joined σ(focus) path "2.20 → 1.85 → 1.52" across the optimization rounds, with a
         /// "(~N% tighter)" suffix when the last σ improved on the first (σ is lower-is-better). Non-finite σ are
-        /// dropped; an empty/all-NaN input yields "". Pure — unit-tested.</summary>
+        /// shown as gaps so a missing fit cannot shift the other stages.</summary>
         public static string FormatSigmaTrajectory(IReadOnlyList<double> sigmas) {
-            var finite = sigmas?.Where(double.IsFinite).ToList() ?? new List<double>();
-            if (finite.Count == 0) {
+            if (sigmas == null || !sigmas.Any(double.IsFinite)) {
                 return string.Empty;
             }
-            var path = string.Join(" → ", finite.Select(s => s.ToString("F2")));
-            var first = finite[0];
-            var last = finite[finite.Count - 1];
-            if (first > 1e-9 && last < first) {
+
+            var path = string.Join(" → ", sigmas.Select(s => double.IsFinite(s) ? s.ToString("F2") : "—"));
+            var first = sigmas[0];
+            var last = sigmas[^1];
+            if (double.IsFinite(first) && double.IsFinite(last) && first > 1e-9 && last < first) {
                 var pct = (first - last) / first * 100.0;
                 return $"{path}  (~{pct:F0}% tighter)";
             }
@@ -644,6 +647,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         // recording it during the first acquire lets re-optimize match labels by id WITHOUT a probe re-load.
         private readonly List<string> loadedRunIds = new List<string>();
         private IReadOnlyList<string> reoptimizeRunFolders;
+
+        public IReadOnlyList<string> ResultSourcePaths => reoptimizeRunFolders;
+
         private IReadOnlyList<string> reoptimizeRunIds;
 
         private CancellationTokenSource cts;
@@ -1171,7 +1177,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         public SourceMode SourceMode {
             get => sourceMode;
             set {
-                if (sourceMode != value) {
+                if (Volatile.Read(ref running) == 0 && sourceMode != value) {
                     sourceMode = value;
                     RaisePropertyChanged();
                     RaisePropertyChanged(nameof(IsReplay));
@@ -1488,7 +1494,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             get => runCount;
             set {
                 var clamped = Math.Max(1, value);
-                if (runCount != clamped) {
+                if (Volatile.Read(ref running) == 0 && runCount != clamped) {
                     runCount = clamped;
                     ResizeSourcePaths();
                     RaisePropertyChanged();
@@ -1966,7 +1972,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         // REPLACED each round (so at most three variants ever exist).
         private OptimizationResult currentResult, optimizedResult, feedbackResult;
         private OptimizationSummary currentSummary, optimizedSummary, feedbackSummary;
-        private OptimizationCurve currentCurve, optimizedCurve, feedbackCurve;
+        private OptimizationCurve[] currentCurves, feedbackCurves;
+        private int selectedRunIndex;
         private OptimizationVariant selectedVariant = OptimizationVariant.Current;
 
         // "Continue optimizing" chain for the Optimized variant: the params at each stage [baseline, round1Best,
@@ -1977,10 +1984,14 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         private const int MaxOptimizationRounds = 3;
         private readonly List<StarDetectorParams> optimizedChain = new List<StarDetectorParams>();
         private readonly List<double> optimizedRoundJ = new List<double>();
-        // The Optimized variant's curve per round [round1, round2, …] (parallel to the chain's non-baseline stages),
-        // retained so the per-frame "Stars per frame" trajectory can show counts across each pass. The latest one is
-        // also held in optimizedCurve for the chart; this list is the only place earlier rounds' curves survive.
-        private readonly List<OptimizationCurve> optimizedRoundCurves = new List<OptimizationCurve>();
+        // Each completed round retains one Mat-free curve per run, in source order.
+        private readonly List<OptimizationCurve[]> optimizedRoundCurves = new();
+
+        private OptimizationCurve CurrentCurve => currentCurves?[selectedRunIndex];
+
+        private OptimizationCurve OptimizedCurve => optimizedRoundCurves.LastOrDefault()?[selectedRunIndex];
+
+        private OptimizationCurve FeedbackCurve => feedbackCurves?[selectedRunIndex];
 
         /// <summary>Number of optimization passes that have produced the current Optimized variant (1 after the
         /// initial optimize; up to <see cref="MaxOptimizationRounds"/> after Continue). 0 when no optimization ran.</summary>
@@ -2057,19 +2068,41 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
 
         public bool HasRoundsSummary => RoundsSummaryText.Length > 0;
 
-        /// <summary>Focus-precision (σ) readout for the summary row. For the Optimized variant after more than one
-        /// pass it shows the full per-round σ path "baseline → R1 → R2 → …" (mirroring <see cref="RoundsSummaryText"/>'s
-        /// J path and <see cref="StarsPerFrame"/>'s counts, all read off the same retained curves); otherwise it falls
-        /// back to the start→finish <see cref="OptimizationSummary.SigmaText"/> (which carries the "(unchanged)" wording
-        /// for a single pass). Stage 0 is the current-settings σ (the same baseline RoundsSummaryText uses for J).</summary>
-        public string FocusPrecisionText {
+        // The desktop headline always describes the joint solution, independently of the inspected run.
+        public string FocusPrecisionText => IsOptimizedVariant && optimizedRoundCurves.Count > 1
+            ? OptimizationSummary.FormatSigmaTrajectory(
+                new[] { MeanSigma(currentCurves) }.Concat(optimizedRoundCurves.Select(MeanSigma)).ToArray())
+            : Summary?.SigmaText ?? string.Empty;
+
+        private static double MeanSigma(OptimizationCurve[] curves) =>
+            curves?.Length > 0 ? curves.Average(curve => curve.MinimumStdError) : double.NaN;
+
+        public double[] FocusSigmaStages => SelectedStages().Select(curve => curve.MinimumStdError).ToArray();
+
+        public sealed class RunComparison {
+            public long? CurrentStars { get; init; }
+
+            public long? ResultStars { get; init; }
+
+            public double CurrentSigma { get; init; }
+
+            public double ResultSigma { get; init; }
+        }
+
+        // Retain the comparison when inspecting Current. Only the selected variant is applied.
+        public IReadOnlyList<RunComparison> RunComparisons {
             get {
-                if (selectedVariant == OptimizationVariant.Optimized && optimizedRoundCurves.Count > 1 && currentCurve != null) {
-                    var sigmas = new List<double>(optimizedRoundCurves.Count + 1) { currentCurve.MinimumStdError };
-                    sigmas.AddRange(optimizedRoundCurves.Select(c => c.MinimumStdError));
-                    return OptimizationSummary.FormatSigmaTrajectory(sigmas);
+                if (currentCurves == null || currentCurves.Length < 2) {
+                    return Array.Empty<RunComparison>();
                 }
-                return Summary?.SigmaText ?? string.Empty;
+
+                var results = IsFeedbackVariant ? feedbackCurves : optimizedRoundCurves.LastOrDefault();
+                return currentCurves.Select((current, i) => new RunComparison {
+                    CurrentStars = current.FrameStarCounts?.Sum(count => (long)count),
+                    ResultStars = results?[i].FrameStarCounts?.Sum(count => (long)count),
+                    CurrentSigma = current.MinimumStdError,
+                    ResultSigma = results?[i].MinimumStdError ?? double.NaN
+                }).ToArray();
             }
         }
 
@@ -2104,17 +2137,31 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             }
         }
 
-        /// <summary>The auto-focus curve plotted for the selected variant.</summary>
+        /// <summary>Zero-based run to inspect. This never changes the variant or the settings to apply.</summary>
+        public int SelectedRunIndex {
+            get => selectedRunIndex;
+            set {
+                if (!IsSummary || IsBusy || currentCurves == null || value < 0 || value >= currentCurves.Length
+                    || value == selectedRunIndex) {
+                    return;
+                }
+
+                selectedRunIndex = value;
+                RaiseRunDependents();
+            }
+        }
+
+        /// <summary>The auto-focus curve plotted for the selected variant and run.</summary>
         public OptimizationCurve SelectedCurve => selectedVariant switch {
-            OptimizationVariant.Feedback => feedbackCurve,
-            OptimizationVariant.Optimized => optimizedCurve,
-            _ => currentCurve
+            OptimizationVariant.Feedback => FeedbackCurve,
+            OptimizationVariant.Optimized => OptimizedCurve,
+            _ => CurrentCurve
         };
 
         public bool HasSelectedCurve => SelectedCurve?.HasFit == true;
         public string SelectedVariantLabel => SelectedCurve?.Label;
 
-        public bool HasCurrent => currentCurve != null;
+        public bool HasCurrent => currentCurves != null;
         public bool HasOptimized => optimizedResult != null;
         public bool HasFeedback => feedbackResult != null;
 
@@ -2165,7 +2212,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 if (selectedVariant != OptimizationVariant.Feedback) {
                     return Array.Empty<FrameStarCountChange>();
                 }
-                return BuildStarCountChanges(optimizedCurve ?? currentCurve, feedbackCurve);
+                return BuildStarCountChanges(OptimizedCurve ?? CurrentCurve, FeedbackCurve);
             }
         }
 
@@ -2184,23 +2231,26 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         /// re-run prompt, the star-count comparison, or the label→gate breakdown.</summary>
         public bool ShowFeedbackPanel => ShowReoptimizePrompt || HasStarCountChanges || HasRecommendation;
 
-        /// <summary>Per-frame (per focuser position) accepted-star count and how it moved across the optimization
-        /// passes, shown in the main results flow (NOT the feedback panel). For the Optimized variant the stages are
-        /// [current, round1, round2, …] (the full Continue path); for the Current variant it is the single current
-        /// count; empty for the Feedback variant (its own <see cref="StarCountChanges"/> panel covers that view).</summary>
-        public IReadOnlyList<FrameStarCountTrajectory> StarsPerFrame {
-            get {
-                if (selectedVariant == OptimizationVariant.Optimized && currentCurve != null && optimizedRoundCurves.Count > 0) {
-                    var stages = new List<OptimizationCurve> { currentCurve }; // stage 0 = current settings
-                    stages.AddRange(optimizedRoundCurves);                      // then each optimization round
-                    return BuildStarCountTrajectories(stages);
+        private IEnumerable<OptimizationCurve> SelectedStages() {
+            if (CurrentCurve == null) {
+                yield break;
+            }
+
+            yield return CurrentCurve;
+            if (IsOptimizedVariant) {
+                foreach (var round in optimizedRoundCurves) {
+                    yield return round[selectedRunIndex];
                 }
-                if (selectedVariant == OptimizationVariant.Current && currentCurve != null) {
-                    return BuildStarCountTrajectories(new[] { currentCurve });  // counts only (single stage)
-                }
-                return Array.Empty<FrameStarCountTrajectory>();
+            } else if (IsFeedbackVariant && FeedbackCurve != null) {
+                yield return FeedbackCurve;
             }
         }
+
+        /// <summary>Keep each position's trajectory within the selected run, even when positions overlap.</summary>
+        public IReadOnlyList<FrameStarCountTrajectory> StarsPerFrame =>
+            IsFeedbackVariant && Summary?.RunCount == 1
+                ? Array.Empty<FrameStarCountTrajectory>()
+                : BuildStarCountTrajectories(SelectedStages().ToArray());
 
         public bool HasStarsPerFrame => StarsPerFrame.Count > 0;
 
@@ -2287,9 +2337,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             RaisePropertyChanged(nameof(IsFeedbackVariant));
             RaisePropertyChanged(nameof(Result));
             RaisePropertyChanged(nameof(Summary));
-            RaisePropertyChanged(nameof(SelectedCurve));
-            RaisePropertyChanged(nameof(HasSelectedCurve));
-            RaisePropertyChanged(nameof(SelectedVariantLabel));
+            RaiseRunDependents();
             RaisePropertyChanged(nameof(HasCurrent));
             RaisePropertyChanged(nameof(HasOptimized));
             RaisePropertyChanged(nameof(HasFeedback));
@@ -2299,19 +2347,13 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             RaisePropertyChanged(nameof(CanApplyExposureTime));
             RaisePropertyChanged(nameof(SweepExposureChangeText));
             RaisePropertyChanged(nameof(ChangedParametersDisplay));
-            RaisePropertyChanged(nameof(StarCountChanges));
-            RaisePropertyChanged(nameof(HasStarCountChanges));
             RaisePropertyChanged(nameof(StarCountChangeBaselineLabel));
-            RaisePropertyChanged(nameof(StarsPerFrame));
-            RaisePropertyChanged(nameof(HasStarsPerFrame));
             RaisePropertyChanged(nameof(StarsPerFrameLabel));
             RaisePropertyChanged(nameof(ShowReoptimizePrompt));
-            RaisePropertyChanged(nameof(ShowFeedbackPanel));
             RaisePropertyChanged(nameof(CanContinueOptimization));
             RaisePropertyChanged(nameof(RoundsCompleted));
             RaisePropertyChanged(nameof(RoundsSummaryText));
             RaisePropertyChanged(nameof(HasRoundsSummary));
-            RaisePropertyChanged(nameof(FocusPrecisionText));
             // The Star signal block reads the SELECTED summary's own Sensitivity gate and advice, so it has to be
             // re-raised on every variant switch exactly like the detection-binning block above — a user toggling to
             // Current must see the gate THOSE settings use, not the one the previous variant reported.
@@ -2331,11 +2373,27 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             ContinueOptimizationCommand.NotifyCanExecuteChanged();
         }
 
+        private void RaiseRunDependents() {
+            RaisePropertyChanged(nameof(SelectedRunIndex));
+            RaisePropertyChanged(nameof(SelectedCurve));
+            RaisePropertyChanged(nameof(HasSelectedCurve));
+            RaisePropertyChanged(nameof(SelectedVariantLabel));
+            RaisePropertyChanged(nameof(StarCountChanges));
+            RaisePropertyChanged(nameof(HasStarCountChanges));
+            RaisePropertyChanged(nameof(StarsPerFrame));
+            RaisePropertyChanged(nameof(HasStarsPerFrame));
+            RaisePropertyChanged(nameof(ShowFeedbackPanel));
+            RaisePropertyChanged(nameof(FocusPrecisionText));
+            RaisePropertyChanged(nameof(FocusSigmaStages));
+            RaisePropertyChanged(nameof(RunComparisons));
+        }
+
         /// <summary>Resets all retained variants (called at the top of a fresh Start).</summary>
         private void ResetVariants() {
             currentResult = optimizedResult = feedbackResult = null;
             currentSummary = optimizedSummary = feedbackSummary = null;
-            currentCurve = optimizedCurve = feedbackCurve = null;
+            selectedRunIndex = 0;
+            currentCurves = feedbackCurves = null;
             optimizedChain.Clear();
             optimizedRoundJ.Clear();
             optimizedRoundCurves.Clear();
@@ -2991,12 +3049,12 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         /// safety net) and the folders must be DISTINCT (optimizing the same run twice is almost certainly a
         /// mistake). Sets <see cref="ErrorMessage"/> and returns false on failure.
         /// </summary>
-        private bool ValidateSourceBeforeStart() {
+        private bool ValidateSourceBeforeStart(bool live, string[] paths) {
             if (IsPerFilterEnabled && string.IsNullOrWhiteSpace(TargetFilterName)) {
                 ErrorMessage = "Select a target filter.";
                 return false;
             }
-            if (SourceMode == SourceMode.Live) {
+            if (live) {
                 if (!isCameraConnected()) {
                     ErrorMessage = "Connect a camera before running a live auto-focus optimization.";
                     return false;
@@ -3027,8 +3085,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             }
 
             var normalized = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (var i = 0; i < RunCount; i++) {
-                var path = i < SourcePaths.Count ? SourcePaths[i] : null;
+            for (var i = 0; i < paths.Length; i++) {
+                var path = paths[i];
                 if (string.IsNullOrWhiteSpace(path)) {
                     ErrorMessage = "Select a saved auto-focus folder.";
                     return false;
@@ -3074,22 +3132,24 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             pendingDetectionBinning = null;
             // Pre-flight validation: Live needs the camera + focuser connected; Saved needs a distinct, non-empty
             // folder per run. On failure, surface the error and stay on SelectSource without starting a run.
-            if (!ValidateSourceBeforeStart()) {
+            var live = IsLive;
+            var paths = SourcePaths.ToArray();
+            if (paths.Length != RunCount || !ValidateSourceBeforeStart(live, paths)) {
                 Interlocked.Exchange(ref running, 0);
                 return;
             }
             // The sweep is centered on the current focuser position, so confirm rough focus before moving anything.
             // Declining leaves the wizard idle with no error (the user chose not to proceed).
-            if (SourceMode == SourceMode.Live && !confirmRoughFocus()) {
+            if (live && !confirmRoughFocus()) {
                 Interlocked.Exchange(ref running, 0);
                 return;
             }
             // Whether this fresh run is a Live sweep decides whether the Summary offers the exposure write-back.
             // (Continue/Re-optimize don't reset it — they preserve the original run's nature.)
-            LastRunWasLive = SourceMode == SourceMode.Live;
+            LastRunWasLive = live;
             // Snapshot the recovery knob NOW so a later edit of the box can't desync the widened capture from the
             // tagging, nor the first optimize pass from the re-optimize/feedback pass. Replay => 0 (recovery inert).
-            capturedRecoveryStepsPerSide = (SourceMode == SourceMode.Live) ? Math.Max(0, FocusRecoverySteps) : 0;
+            capturedRecoveryStepsPerSide = (live) ? Math.Max(0, FocusRecoverySteps) : 0;
             ResetVariants();
             // Clear stale progress so a re-run after a cancel/complete doesn't briefly show the previous run's
             // evaluation count / phase / improvement before the first progress callback overwrites them.
@@ -3133,7 +3193,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 // 1. Acquire — load every source into a LoadedRun. AcquireAsync disposes its own partial list on an
                 //    early-out/exception, so a null return has already cleaned up.
                 CurrentStep = WizardStep.Acquire;
-                loadedRuns = await AcquireAsync(token).ConfigureAwait(true);
+                loadedRuns = await AcquireAsync(live, paths, token).ConfigureAwait(true);
                 if (loadedRuns == null) {
                     return; // ErrorMessage already set, or cancelled
                 }
@@ -3192,12 +3252,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     ChangedVariables = new List<(string Name, double SeedValue, double BestValue)>()
                 };
                 currentSummary = BuildCurrentSummary(built.Summary);
-                currentCurve = built.CurrentCurve;
+                currentCurves = built.CurrentCurves;
 
                 if (optimized) {
                     optimizedResult = optimizeResult;
                     optimizedSummary = built.Summary;
-                    optimizedCurve = built.OptimizedCurve;
                     // Round 1 of the "Continue optimizing" chain: [current settings, this pass's best]. Continue
                     // appends a stage per pass; the trajectory table reads these.
                     optimizedChain.Clear();
@@ -3206,7 +3265,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     optimizedRoundJ.Clear();
                     optimizedRoundJ.Add(optimizeResult.BestJ);
                     optimizedRoundCurves.Clear();
-                    optimizedRoundCurves.Add(built.OptimizedCurve); // round-1 curve (stage 0 = currentCurve, the baseline)
+                    optimizedRoundCurves.Add(built.OptimizedCurves); // round-1 curve (stage 0 = currentCurve, the baseline)
                     // Only PRESENT the optimized result as the recommendation when it strictly beats the user's
                     // current settings. The search seeds from the default params and guarantees ">= seed", NOT
                     // ">= current"; on a saturated/easy run it can converge to a local optimum worse than a well-tuned
@@ -3270,13 +3329,14 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         /// missing/invalid source. Each loaded run owns a disposable <see cref="RunEvaluationData"/> (cached source
         /// Mats); on any early-out (error/cancel) or exception this disposes whatever was loaded so a partial
         /// acquisition never leaks. On full success the caller (<see cref="StartAsync"/>) owns disposing the list.</summary>
-        private async Task<List<LoadedRun>> AcquireAsync(CancellationToken token) {
-            var runs = new List<LoadedRun>(RunCount);
+        private async Task<List<LoadedRun>> AcquireAsync(bool live, string[] paths, CancellationToken token) {
+            var runs = new List<LoadedRun>(paths.Length);
+            var budget = ReplayMemoryBudget.ForBatch(paths.Length);
             try {
-                for (var i = 0; i < RunCount; i++) {
+                for (var i = 0; i < paths.Length; i++) {
                     token.ThrowIfCancellationRequested();
                     string folder;
-                    if (SourceMode == SourceMode.Live) {
+                    if (live) {
                         folder = await RunLiveAttemptAsync(token).ConfigureAwait(true);
                         if (string.IsNullOrEmpty(folder)) {
                             ErrorMessage = "The live sweep did not produce a saved set of frames. Check the focuser and try again.";
@@ -3285,7 +3345,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                             return null;
                         }
                     } else {
-                        folder = i < SourcePaths.Count ? SourcePaths[i] : null;
+                        folder = paths[i];
                         if (string.IsNullOrEmpty(folder)) {
                             ErrorMessage = "Select a saved auto-focus folder.";
                             CurrentStep = WizardStep.SelectSource;
@@ -3298,7 +3358,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     var loadProgress = new Progress<RunLoadProgress>(rp =>
                         SetProgress("Loading frames", rp.Current, rp.Total));
                     // Load + stamp the recovery snapshot together through the single choke-point (see LoadRunStampedAsync).
-                    var loaded = await LoadRunStampedAsync(folder, null, loadProgress, token).ConfigureAwait(true);
+                    var loaded = await LoadRunStampedAsync(folder, null, loadProgress, token, budget).ConfigureAwait(true);
                     runs.Add(loaded);
                     // Record the actual folder loaded (in load order) so the re-optimize path can re-read it from disk
                     // after the source Mats are disposed. Snapshotted in SnapshotReviewInputs on full success.
@@ -3336,8 +3396,13 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         /// re-optimize intentionally reuse the originating Start's snapshot. 0 for Replay/non-Live => the stamp is inert
         /// (RunEvaluationData is byte-identical to before, <see cref="RunEvaluationMetrics.FrameIsRecovery"/> stays null).</summary>
         private async Task<LoadedRun> LoadRunStampedAsync(
-            string folder, IReadOnlyList<FrameLabels> frameLabels, IProgress<RunLoadProgress> progress, CancellationToken token) {
-            var loaded = await loader.LoadSavedRunAsync(folder, region, frameLabels, progress, ResolveBaselineOptionsOverride(), token).ConfigureAwait(true);
+            string folder, IReadOnlyList<FrameLabels> frameLabels, IProgress<RunLoadProgress> progress,
+            CancellationToken token, ReplayMemoryBudget budget = null) {
+            var baseline = ResolveBaselineOptionsOverride();
+            var loaded = loader is RunEvaluationLoader fileLoader && budget != null
+                ? await fileLoader.LoadSavedRunAsync(folder, region, frameLabels, progress, baseline, token, budget).ConfigureAwait(true)
+                : await loader.LoadSavedRunAsync(folder, region, frameLabels, progress, baseline, token).ConfigureAwait(true);
+
             if (loaded?.Data != null) {
                 loaded.Data.RecoveryStepsPerSide = capturedRecoveryStepsPerSide;
             }
@@ -4168,7 +4233,22 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             return (core, recovery);
         }
 
-        private async Task<(OptimizationSummary Summary, OptimizationCurve CurrentCurve, OptimizationCurve OptimizedCurve)>
+        private static OptimizationCurve BuildCurve(RunEvaluationResult evaluation, string label) {
+            var (core, recovery) = PartitionRecoveryPoints(evaluation);
+            return new OptimizationCurve {
+                Label = label,
+                Points = evaluation.Points,
+                Fit = evaluation.BestFit,
+                CorePoints = core,
+                RecoveryPoints = recovery,
+                PositionsChecked = evaluation.Metrics.PositionsChecked,
+                PositionsRepeated = evaluation.Metrics.PositionsRepeated,
+                FrameStarCounts = evaluation.Metrics.FrameStarCounts,
+                FrameFocuserPositions = evaluation.Metrics.FrameFocuserPositions
+            };
+        }
+
+        private async Task<(OptimizationSummary Summary, OptimizationCurve[] CurrentCurves, OptimizationCurve[] OptimizedCurves)>
             BuildSummaryAsync(IReadOnlyList<LoadedRun> runs, OptimizationResult res, CancellationToken token) {
             // The displayed "before" is the user's CURRENT settings (Baseline), NOT the optimizer's default seed.
             var baseline = runs[0].Baseline;
@@ -4202,10 +4282,10 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 }
             }
 
-            // σ(focus) before/after, averaged over the runs (the first run also yields the representative best fit
-            // AND the curves we plot — baseline = "Current", best = "Optimized"; both carry the scatter points + fit).
+            // Keep the joint summary and the first run's capture advice independent of the displayed run.
             double baselineSigmaSum = 0.0, bestSigmaSum = 0.0;
-            var baselineSigmaCount = 0; var bestSigmaCount = 0;
+            var baselineSigmaCount = 0;
+            var bestSigmaCount = 0;
             AlglibHyperbolicFitting representativeBestFit = null;
             // The CURRENT-settings fit minimum from the representative run: the measured in-focus HFR the detection
             // binning recommendation is derived from. Detection reports HFR in captured pixels regardless of the
@@ -4216,10 +4296,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             var baselineFitRSquared = double.NaN;
             // The exposure-time recommendation, derived from run 0 ONLY — matching the detection-binning precedent
             // above. With several Replay runs the per-run exposures may legitimately differ, and a single number
-            // covering all of them would be ill-defined; the representative run is the one whose curve is plotted.
+            // covering all of them would be ill-defined.
             var (runExposureSeconds, runExposureIsAssumed) = ResolveRunExposureSeconds(runs[0]);
             ExposureRecommendation exposureAdvice = null, baselineExposureAdvice = null;
-            OptimizationCurve currentCurveLocal = null, optimizedCurveLocal = null;
+            var baselineCurves = new OptimizationCurve[runs.Count];
+            var bestCurves = new OptimizationCurve[runs.Count];
             // F18 — what the representative run actually DETECTED, per frame, so the step recommendation can be
             // bounded by detectability and not by curve geometry alone. Same run 0 the fit and the exposure advice
             // come from; the metrics are already in hand, so this costs no extra evaluation.
@@ -4230,8 +4311,19 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 summaryFramesDone += runs[i].Data.FrameCount;
                 var bestEval = await runs[i].Data.EvaluateAndFitAsync(res.BestParams, SummaryFrameProgress(), token).ConfigureAwait(true);
                 summaryFramesDone += runs[i].Data.FrameCount;
-                if (double.IsFinite(baselineEval.Metrics.SigmaFocus)) { baselineSigmaSum += baselineEval.Metrics.SigmaFocus; baselineSigmaCount++; }
-                if (double.IsFinite(bestEval.Metrics.SigmaFocus)) { bestSigmaSum += bestEval.Metrics.SigmaFocus; bestSigmaCount++; }
+                if (double.IsFinite(baselineEval.Metrics.SigmaFocus)) {
+                    baselineSigmaSum += baselineEval.Metrics.SigmaFocus;
+                    baselineSigmaCount++;
+                }
+
+                if (double.IsFinite(bestEval.Metrics.SigmaFocus)) {
+                    bestSigmaSum += bestEval.Metrics.SigmaFocus;
+                    bestSigmaCount++;
+                }
+
+                baselineCurves[i] = BuildCurve(baselineEval, "Current");
+                bestCurves[i] = BuildCurve(bestEval, "Optimized");
+
                 if (i == 0) {
                     representativeBestFit = bestEval.BestFit;
                     // The OPTIMIZED variant's counts, matching the fit above: the recommendation describes the
@@ -4244,7 +4336,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                         RecoveryStepsPerSide = capturedRecoveryStepsPerSide
                     };
                     // This summary describes the OPTIMIZED variant, so its in-focus HFR comes from the optimized
-                    // curve — the one plotted above it and the one Accept puts into service. The current-settings
+                    // curve for the first run. The current-settings
                     // numbers are carried alongside for BuildCurrentSummary.
                     measuredInFocusHfr = bestEval.BestFit?.Minimum.Y ?? double.NaN;
                     measuredFitRSquared = bestEval.Metrics?.RSquared ?? double.NaN;
@@ -4261,20 +4353,6 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     // BaselineSensitivity.
                     exposureAdvice = ExposureRecommender.Recommend(bestEval.Metrics, objectiveConstants, runExposureSeconds, res.BestParams);
                     baselineExposureAdvice = ExposureRecommender.Recommend(baselineEval.Metrics, objectiveConstants, runExposureSeconds, baseline);
-                    var (baselineCore, baselineRecovery) = PartitionRecoveryPoints(baselineEval);
-                    var (bestCore, bestRecovery) = PartitionRecoveryPoints(bestEval);
-                    currentCurveLocal = new OptimizationCurve {
-                        Label = "Current", Points = baselineEval.Points, Fit = baselineEval.BestFit,
-                        CorePoints = baselineCore, RecoveryPoints = baselineRecovery,
-                        FrameStarCounts = baselineEval.Metrics.FrameStarCounts,
-                        FrameFocuserPositions = baselineEval.Metrics.FrameFocuserPositions
-                    };
-                    optimizedCurveLocal = new OptimizationCurve {
-                        Label = "Optimized", Points = bestEval.Points, Fit = bestEval.BestFit,
-                        CorePoints = bestCore, RecoveryPoints = bestRecovery,
-                        FrameStarCounts = bestEval.Metrics.FrameStarCounts,
-                        FrameFocuserPositions = bestEval.Metrics.FrameFocuserPositions
-                    };
                 }
             }
 
@@ -4287,8 +4365,8 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 ChangedParameters = changed,
                 SeedJ = currentBaselineJ,
                 BestJ = res.BestJ,
-                SeedSigmaFocus = baselineSigmaCount > 0 ? baselineSigmaSum / baselineSigmaCount : double.NaN,
-                BestSigmaFocus = bestSigmaCount > 0 ? bestSigmaSum / bestSigmaCount : double.NaN,
+                SeedSigmaFocus = baselineSigmaCount == runs.Count ? baselineSigmaSum / baselineSigmaCount : double.NaN,
+                BestSigmaFocus = bestSigmaCount == runs.Count ? bestSigmaSum / bestSigmaCount : double.NaN,
                 RunCount = runs.Count,
                 RecommendedStepSize = recommendation.StepSize,
                 RecommendedOffsetSteps = recommendation.OffsetSteps,
@@ -4319,7 +4397,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 ExposureAdvice = exposureAdvice,
                 BaselineExposureAdvice = baselineExposureAdvice
             };
-            return (summary, currentCurveLocal, optimizedCurveLocal);
+            return (summary, baselineCurves, bestCurves);
         }
 
         /// <summary>
@@ -4570,20 +4648,19 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         /// </summary>
         private void AdoptFreshTuning(
             OptimizationResult optimizeResult,
-            (OptimizationSummary Summary, OptimizationCurve CurrentCurve, OptimizationCurve OptimizedCurve) built) {
+            (OptimizationSummary Summary, OptimizationCurve[] CurrentCurves, OptimizationCurve[] OptimizedCurves) built) {
             optimizedResult = optimizeResult;
             optimizedSummary = built.Summary;
-            optimizedCurve = built.OptimizedCurve;
-            currentCurve = built.CurrentCurve;
+            currentCurves = built.CurrentCurves;
             optimizedChain.Clear();
             optimizedChain.Add(optimizeResult.BestParams);
             optimizedRoundJ.Clear();
             optimizedRoundJ.Add(optimizeResult.BestJ);
             optimizedRoundCurves.Clear();
-            optimizedRoundCurves.Add(built.OptimizedCurve);
+            optimizedRoundCurves.Add(built.OptimizedCurves);
             feedbackResult = null;
             feedbackSummary = null;
-            feedbackCurve = null;
+            feedbackCurves = null;
             currentSummary = BuildCurrentSummary(built.Summary);
             OptimizerImprovedOverCurrent = optimizeResult.BestJ > currentBaselineJ + ImprovementEpsilon;
             selectedVariant = OptimizationVariant.Optimized;
@@ -4884,6 +4961,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             try {
                 CurrentStep = WizardStep.Optimize;
                 reloaded = new List<LoadedRun>(reoptimizeRunFolders.Count);
+                var budget = ReplayMemoryBudget.ForBatch(reoptimizeRunFolders.Count);
                 for (var i = 0; i < reoptimizeRunFolders.Count; i++) {
                     token.ThrowIfCancellationRequested();
                     SetProgress("Re-loading frames", 0, 0);
@@ -4903,7 +4981,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     // CRITICAL: load + stamp through the single choke-point (LoadRunStampedAsync) so the feedback/second
                     // optimize pass reuses the SAME recovery snapshot the first pass used — otherwise it loses the tag and
                     // its runs hard-floor on star-count gates, making its J disagree with pass 1.
-                    var loaded = await LoadRunStampedAsync(folder, frameLabels, loadProgress, token).ConfigureAwait(true);
+                    var loaded = await LoadRunStampedAsync(folder, frameLabels, loadProgress, token, budget).ConfigureAwait(true);
                     reloaded.Add(loaded);
                 }
 
@@ -4949,10 +5027,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 feedbackSummary = built.Summary;
                 feedbackSummary.PriorSigmaFocus = optimizedSummary?.BestSigmaFocus;
                 feedbackSummary.PriorBestJ = optimizedResult?.BestJ;
-                feedbackCurve = built.OptimizedCurve;
-                if (feedbackCurve != null) {
-                    feedbackCurve.Label = "Optimized (with feedback)";
+                feedbackCurves = built.OptimizedCurves;
+                foreach (var curve in feedbackCurves) {
+                    curve.Label = "Optimized (with feedback)";
                 }
+
                 selectedVariant = OptimizationVariant.Feedback;
                 RaiseSelectedVariantDependents();
 
@@ -5024,6 +5103,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             try {
                 CurrentStep = WizardStep.Optimize;
                 reloaded = new List<LoadedRun>(reoptimizeRunFolders.Count);
+                var budget = ReplayMemoryBudget.ForBatch(reoptimizeRunFolders.Count);
                 for (var i = 0; i < reoptimizeRunFolders.Count; i++) {
                     token.ThrowIfCancellationRequested();
                     SetProgress("Re-loading frames", 0, 0);
@@ -5033,7 +5113,7 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                     // No labels for a plain continue (byte-identical to the no-label load); load + stamp through the single
                     // choke-point (LoadRunStampedAsync) so a continued round keeps the recovery tag and its J stays
                     // comparable with the prior round. 0 for Replay/N=0 => inert.
-                    var loaded = await LoadRunStampedAsync(folder, null, loadProgress, token).ConfigureAwait(true);
+                    var loaded = await LoadRunStampedAsync(folder, null, loadProgress, token, budget).ConfigureAwait(true);
                     reloaded.Add(loaded);
                 }
 
@@ -5056,10 +5136,9 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 // The latest pass REPLACES the Optimized variant (chart + Accept follow it); append the trajectory stage.
                 optimizedResult = optimizeResult;
                 optimizedSummary = built.Summary;
-                optimizedCurve = built.OptimizedCurve;
                 optimizedChain.Add(optimizeResult.BestParams);
                 optimizedRoundJ.Add(optimizeResult.BestJ);
-                optimizedRoundCurves.Add(built.OptimizedCurve); // retain this round's curve for the per-frame trajectory
+                optimizedRoundCurves.Add(built.OptimizedCurves); // retain this round's curve for the per-frame trajectory
                 OptimizerImprovedOverCurrent = optimizeResult.BestJ > currentBaselineJ + ImprovementEpsilon;
                 selectedVariant = OptimizationVariant.Optimized;
                 RaiseSelectedVariantDependents();
@@ -5130,12 +5209,13 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             try {
                 CurrentStep = WizardStep.Optimize;
                 reloaded = new List<LoadedRun>(reoptimizeRunFolders.Count);
+                var budget = ReplayMemoryBudget.ForBatch(reoptimizeRunFolders.Count);
                 for (var i = 0; i < reoptimizeRunFolders.Count; i++) {
                     token.ThrowIfCancellationRequested();
                     SetProgress($"Re-loading frames for {target}x{target}", 0, 0);
                     var loadProgress = new Progress<RunLoadProgress>(rp =>
                         SetProgress($"Loading frames for {target}x{target}", rp.Current, rp.Total));
-                    reloaded.Add(await LoadRunStampedAsync(reoptimizeRunFolders[i], null, loadProgress, token).ConfigureAwait(true));
+                    reloaded.Add(await LoadRunStampedAsync(reoptimizeRunFolders[i], null, loadProgress, token, budget).ConfigureAwait(true));
                 }
 
                 await AnalyzeWithProgressAsync(reloaded, r => r.Seed, token).ConfigureAwait(true);

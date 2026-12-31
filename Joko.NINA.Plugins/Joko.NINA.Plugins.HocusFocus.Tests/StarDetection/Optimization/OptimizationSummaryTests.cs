@@ -202,11 +202,12 @@ public class OptimizationSummaryTests {
     }
 
     [Test]
-    public void FormatSigmaTrajectory_DropsNonFinite_AndHandlesEmpty() {
+    public void FormatSigmaTrajectory_PreservesMissingStages_AndHandlesEmpty() {
         Assert.Multiple(() => {
-            // Non-finite stages are dropped; the suffix compares the surviving first/last (2.00 → 1.50 ≈ 25%).
             Assert.That(OptimizationSummary.FormatSigmaTrajectory(new[] { double.NaN, 2.00, double.NaN, 1.50 }),
-                Does.Contain("2.00 → 1.50").And.Contain("25% tighter"));
+                Is.EqualTo("— → 2.00 → — → 1.50"));
+            Assert.That(OptimizationSummary.FormatSigmaTrajectory(new[] { 2.00, 1.5, double.NaN }),
+                Is.EqualTo("2.00 → 1.50 → —"));
             Assert.That(OptimizationSummary.FormatSigmaTrajectory(new[] { double.NaN, double.NaN }), Is.Empty);
             Assert.That(OptimizationSummary.FormatSigmaTrajectory(new double[0]), Is.Empty);
             Assert.That(OptimizationSummary.FormatSigmaTrajectory(null), Is.Empty);

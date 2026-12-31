@@ -901,6 +901,7 @@ namespace TestApp {
                 // F23: also zero the marginal-SNR false-positive proxy, so --legacy-objective stays a true
                 // pre-change arm rather than "pre-change except for the newest term".
                 objectiveConstants.MarginalSnrStrength = 0.0;
+                objectiveConstants.PositionMismatchStrength = 0.0;
             }
             // F23 arm overrides. Applied HERE — after the constants are built, before the optimizer is constructed —
             // because this single instance feeds the search, baselineJ, the hard floor, the summary and the exposure

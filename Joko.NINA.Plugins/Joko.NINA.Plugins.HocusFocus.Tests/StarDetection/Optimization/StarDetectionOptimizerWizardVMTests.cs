@@ -952,6 +952,157 @@ public class StarDetectionOptimizerWizardVMTests {
     }
 
     [Test]
+    public async Task ReplayKeepsValidatedFoldersAndModeThroughoutAcquisition() {
+        var loader = LoaderReturning(GoodRun("first"), GoodRun("second"));
+        using var vm = NewVM(loader, frameReviewBuilder: new FakeReviewBuilder().Build);
+        vm.RunCount = 2;
+        vm.SourcePaths[0] = "first";
+        vm.SourcePaths[1] = "second";
+        loader.When(x => x.LoadSavedRunAsync(
+            "first", Arg.Any<StarDetectionRegion>(), Arg.Any<IReadOnlyList<FrameLabels>>(),
+            Arg.Any<IProgress<RunLoadProgress>>(), Arg.Any<IStarDetectionOptions>(), Arg.Any<CancellationToken>()))
+            .Do(_ => {
+                vm.SourcePaths[1] = "first";
+                vm.SourceMode = SourceMode.Live;
+                vm.RunCount = 3;
+            });
+
+        await vm.StartAsync(CancellationToken.None);
+
+        Assert.That(vm.SourcePaths[1], Is.EqualTo("first"), "The simulated edit took place during loading");
+        Assert.That(vm.SourceMode, Is.EqualTo(SourceMode.Replay));
+        Assert.That(vm.RunCount, Is.EqualTo(2));
+        Assert.That(vm.ResultSourcePaths, Is.EqualTo(new[] { "first", "second" }), vm.ErrorMessage);
+    }
+
+    [Test]
+    public void ReplayBudget_ChargesEveryRunAndLeavesHeadroom() {
+        var budget = new ReplayMemoryBudget(2400);
+        budget.Reserve(20, 3);
+        budget.Reserve(10, 4);
+        Assert.Throws<InvalidOperationException>(() => budget.Reserve(1, 1));
+        Assert.Throws<InvalidOperationException>(() => budget.Reserve(long.MaxValue, 90));
+        Assert.That(ReplayMemoryBudget.ForBatch(1), Is.Null);
+    }
+
+    [Test]
+    public async Task ReplayKeepsPositionSupportWithEachRunAndVariant() {
+        var detect = OptimizableDetect();
+        var run = new LoadedRun {
+            Data = new RunEvaluationData("registered", NineFrames(), async (image, p, token) => {
+                var result = await detect(image, p, token);
+                result.ImageWidth = 1000;
+                result.ImageHeight = 1000;
+                result.StarCenters = Enumerable.Range(0, result.StarCount - 1)
+                    .Select(i => (100.0 + 100 * (i % 5), 100.0 + 100 * (i / 5)))
+                    .Append((800.0, 500.0 + ((int)image - HyperbolaP0) / 2))
+                    .ToArray();
+                return result;
+            }, NewAlglib(), DefaultFitConfig()),
+            Seed = new StarDetectorParams { Sensitivity = 2, StarClippingMultiplier = 2.0 },
+            AfOptions = new AutoFocusEngineOptions { AutoFocusStepSize = DefaultStepSize, AutoFocusInitialOffsetSteps = 4 }
+        };
+        using var vm = NewVM(LoaderReturning(GoodRun(), run), frameReviewBuilder: new FakeReviewBuilder().Build);
+        vm.RunCount = 2;
+        vm.SourcePaths[0] = "no-centers";
+        vm.SourcePaths[1] = "registered";
+        await vm.StartAsync(CancellationToken.None);
+
+        Assert.That(vm.CurrentStep, Is.EqualTo(WizardStep.Summary), vm.ErrorMessage);
+        Assert.That(vm.SelectedCurve.PositionsChecked, Is.Zero);
+
+        vm.SelectedRunIndex = 1;
+        vm.IsCurrentVariant = true;
+        Assert.That(vm.SelectedCurve.PositionsChecked, Is.EqualTo(90));
+        Assert.That(vm.SelectedCurve.PositionsRepeated, Is.EqualTo(81));
+
+        vm.IsOptimizedVariant = true;
+        Assert.That(vm.SelectedCurve.PositionsChecked, Is.GreaterThan(90));
+        Assert.That(vm.SelectedCurve.PositionsRepeated, Is.EqualTo(vm.SelectedCurve.FrameStarCounts.Sum() - 9));
+
+        vm.SelectedRunIndex = 0;
+        Assert.That(vm.SelectedCurve.PositionsChecked, Is.Zero);
+    }
+
+    [Test]
+    public async Task SelectedRunIndex_SwitchesCurvesAndCountsWithoutChangingTheJointResult() {
+        var loader = LoaderReturning(
+            GoodRun("a"), LargeStarRun("b", optSensitivity: 2),
+            GoodRun("a"), LargeStarRun("b", optSensitivity: 2),
+            GoodRun("c"));
+        using var vm = NewVM(loader, frameReviewBuilder: new FakeReviewBuilder().Build);
+        vm.RunCount = 2;
+        vm.SourcePaths[0] = "first";
+        vm.SourcePaths[1] = "second";
+        await vm.StartAsync(CancellationToken.None);
+        vm.IsOptimizedVariant = true;
+        Assert.That(vm.CurrentStep, Is.EqualTo(WizardStep.Summary), vm.ErrorMessage);
+
+        var first = vm.SelectedCurve;
+        var summary = vm.Summary;
+        var result = vm.Result;
+        vm.ApplyRecommendedStepSize = false;
+        Assert.That(vm.SelectedRunIndex, Is.Zero);
+        Assert.That(vm.StarsPerFrame.First().Stages[0], Is.EqualTo(10));
+
+        vm.SelectedRunIndex = 1;
+        var second = vm.SelectedCurve;
+        Assert.That(vm.ResultSourcePaths, Is.EqualTo(new[] { "first", "second" }));
+        Assert.That(vm.RunComparisons.Select(row => row.CurrentStars), Is.EqualTo(new long[] { 90, 198 }));
+        Assert.That(vm.RunComparisons[1].ResultStars, Is.EqualTo(second.FrameStarCounts.Sum()));
+        Assert.That(vm.FocusPrecisionText, Is.EqualTo(summary.SigmaText));
+        Assert.That(vm.FocusSigmaStages.Last(), Is.EqualTo(second.MinimumStdError));
+        Assert.Multiple(() => {
+            Assert.That(second.Points.Min(p => p.Y), Is.EqualTo(LargeStarHyperbolaA).Within(0.01));
+            Assert.That(vm.StarsPerFrame.First().Stages[0], Is.EqualTo(22));
+            Assert.That(vm.StarsPerFrame.First().Stages[1], Is.EqualTo(second.FrameStarCounts[0]));
+            Assert.That(vm.Summary, Is.SameAs(summary));
+            Assert.That(vm.Result, Is.SameAs(result));
+            Assert.That(vm.ApplyRecommendedStepSize, Is.False);
+        });
+
+        vm.SelectedRunIndex = -1;
+        vm.SelectedRunIndex = 2;
+        Assert.That(vm.SelectedCurve, Is.SameAs(second));
+        vm.IsCurrentVariant = true;
+        Assert.That(vm.StarsPerFrame.First().Stages, Is.EqualTo(new[] { 22 }));
+        Assert.That(vm.SelectedCurve.Points.Min(p => p.Y), Is.EqualTo(LargeStarHyperbolaA).Within(0.01));
+        vm.IsOptimizedVariant = true;
+        vm.SelectedRunIndex = 0;
+        Assert.That(vm.SelectedCurve, Is.SameAs(first));
+
+        vm.SelectedRunIndex = 1;
+        await vm.ContinueOptimizationCommand.ExecuteAsync(null);
+        Assert.That(vm.SelectedRunIndex, Is.EqualTo(1));
+        Assert.That(vm.StarsPerFrame.First().Stages, Is.EqualTo(new[] {
+            22, second.FrameStarCounts[0], vm.SelectedCurve.FrameStarCounts[0]
+        }));
+
+        Assert.That(vm.FocusSigmaStages.Length, Is.EqualTo(3));
+        Assert.That(vm.RunComparisons[1].ResultStars, Is.EqualTo(vm.SelectedCurve.FrameStarCounts.Sum()));
+
+        var noFit = new OptimizationCurve {
+            FrameStarCounts = new[] { 4, 6 },
+            FrameFocuserPositions = new[] { 100, 200 }
+        };
+        SetPrivate(vm, "feedbackResult", result);
+        SetPrivate(vm, "feedbackSummary", summary);
+        SetPrivate(vm, "feedbackCurves", new[] { first, noFit });
+        vm.IsFeedbackVariant = true;
+        Assert.That(vm.SelectedCurve, Is.SameAs(noFit));
+        Assert.That(vm.HasSelectedCurve, Is.False);
+        Assert.That(vm.FocusSigmaStages.Last(), Is.NaN);
+        Assert.That(vm.RunComparisons[1].ResultSigma, Is.NaN);
+        Assert.That(vm.RunComparisons[1].ResultStars, Is.EqualTo(10));
+
+        vm.BackCommand.Execute(null);
+        vm.RunCount = 1;
+        await vm.StartAsync(CancellationToken.None);
+        Assert.That(vm.SelectedRunIndex, Is.Zero);
+        Assert.That(vm.StarsPerFrame.First().Stages[0], Is.EqualTo(10));
+    }
+
+    [Test]
     public void RunCount_Setter_ResizesSourcePaths() {
         var vm = NewVM(LoaderReturning(GoodRun()));
         vm.RunCount = 3;
@@ -4055,7 +4206,7 @@ public class StarDetectionOptimizerWizardVMTests {
         // Building a REAL feedback variant needs a full Review round-trip with labels; the reset is what is under
         // test, so all THREE fields are planted directly. Planting only feedbackResult would under-test it:
         // HasFeedback reads that one field, so nulling it alone makes the variant unreachable and the two the
-        // chart and the summary actually read (feedbackCurve, feedbackSummary) could survive unnoticed.
+        // chart and the summary actually read (feedbackCurves, feedbackSummary) could survive unnoticed.
         var plantedSummary = new OptimizationSummary { BestJ = 0.5, SeedJ = 0.5 };
         var plantedCurve = new OptimizationCurve { Label = "planted feedback" };
         PlantFeedbackVariant(vm, plantedSummary, plantedCurve);
@@ -4075,7 +4226,7 @@ public class StarDetectionOptimizerWizardVMTests {
             // unreachable once feedbackResult is null, so nothing else can distinguish "dropped" from "orphaned".
             Assert.That(FeedbackField(vm, "feedbackResult"), Is.Null);
             Assert.That(FeedbackField(vm, "feedbackSummary"), Is.Null);
-            Assert.That(FeedbackField(vm, "feedbackCurve"), Is.Null);
+            Assert.That(FeedbackField(vm, "feedbackCurves"), Is.Null);
         });
 
         vm.SelectedVariant = OptimizationVariant.Feedback;
@@ -4087,7 +4238,7 @@ public class StarDetectionOptimizerWizardVMTests {
         StarDetectionOptimizerWizardVM vm, OptimizationSummary summary, OptimizationCurve curve) {
         SetPrivate(vm, "feedbackResult", new OptimizationResult { BestParams = new StarDetectorParams(), BestJ = 0.5, SeedJ = 0.5 });
         SetPrivate(vm, "feedbackSummary", summary);
-        SetPrivate(vm, "feedbackCurve", curve);
+        SetPrivate(vm, "feedbackCurves", new[] { curve });
     }
 
     // ── F32: expose RESTARTS, not the keep floor ────────────────────────────────────────────────────────────

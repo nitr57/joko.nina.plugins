@@ -125,6 +125,33 @@ public class RunEvaluationDataTests {
     }
 
     [Test]
+    public async Task EvaluateAsync_ReportsPositionSupportWithoutFilteringCountsOrHfr() {
+        var frames = NineFrames();
+        var stable = Enumerable.Range(0, 16).Select(i => (100.0 + 120 * (i % 4), 100.0 + 120 * (i / 4)));
+        var data = new RunEvaluationData("positions", frames, (image, p, token) => {
+            int position = (int)image;
+            var centers = stable.Append((800.0, 500.0 + (position - HyperbolaP0) / 2)).ToArray();
+            return Task.FromResult(new FrameDetectionResult {
+                AverageHFR = Hfr(position),
+                HFRStdDev = 0.05,
+                StarCount = centers.Length,
+                StarCenters = centers,
+                ImageWidth = 1000,
+                ImageHeight = 1000
+            });
+        }, NewAlglib(), DefaultFitConfig());
+
+        var result = await data.EvaluateAndFitAsync(new StarDetectorParams(), CancellationToken.None);
+
+        Assert.Multiple(() => {
+            Assert.That(result.Metrics.PositionsChecked, Is.EqualTo(9 * 17));
+            Assert.That(result.Metrics.PositionsRepeated, Is.EqualTo(9 * 16));
+            Assert.That(result.Metrics.FrameStarCounts, Is.All.EqualTo(17));
+            Assert.That(result.PooledHfrAt(HyperbolaP0), Is.EqualTo(HyperbolaA).Within(1e-9));
+        });
+    }
+
+    [Test]
     public async Task EvaluateAsync_StarvedFrames_HardFailsViaJRun() {
         // Some frames return fewer than NHard stars => the objective's hard constraint maps J to 0.
         var c = new ObjectiveConstants();
