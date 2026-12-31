@@ -240,6 +240,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
         // Floor on the penalty so this term alone can never drive J to 0 (the hard floors own the hard-fail path).
         public double MarginalSnrMinFactor { get; set; } = 0.5;
 
+        // A non-repeating center may be a moving source or a poorly centered defocused star,
+        // but also a real star visible only at best focus. Limit the influence to half the
+        // default plateau tie-break weight, without changing the detector or its HFR samples.
+        public double PositionMismatchStrength { get; set; } = 0.01;
+
         // ── Region-coverage reward (SCoverage) ─────────────────────────────────────────────────────────────
         // ADDITIVE sub-score folded into the renormalized weighted sum: the near-focus mean fraction of an N×M
         // sensor tiling that holds ≥1 accepted star. Rewards SPREAD (a cluster of stars in one corner scores worse
@@ -275,6 +280,12 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
     /// so the objective and the search engine remain label-agnostic.
     /// </summary>
     public sealed class RunEvaluationMetrics {
+        /// <summary>Detections in registered core frames. Zero means no reliable comparison.</summary>
+        public int PositionsChecked { get; set; }
+
+        /// <summary>Of PositionsChecked, those with a counterpart at a different focus position.</summary>
+        public int PositionsRepeated { get; set; }
+
         public double SigmaFocus { get; set; }        // bestFit.MinimumStdError (may be NaN)
         public double LooStdError { get; set; }       // leave-one-out best-focus std-error fallback (may be NaN)
         public double StepSize { get; set; }          // AF step size used in the fit (> 0)
@@ -515,12 +526,17 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             // recall. Applied after the weighted sum, like the other multiplicative penalties.
             j *= SHfrOutlier(m, c);
 
-            // F23: MULTIPLICATIVE marginal-SNR false-positive proxy — the objective's only false-positive cost.
+            // F23: MULTIPLICATIVE marginal-SNR false-positive proxy.
             // Returns exactly 1.0 when there is no per-star SNR data, when MarginalSnrStrength is 0, or when no
             // near-focus accepted star sits below the absolute peak-SNR floor (which is guaranteed whenever the
             // candidate's Sensitivity is at or above that floor, since the accepted-SNR sample is left-censored
             // there). Applied after the weighted sum, like the other multiplicative penalties.
             j *= SMarginalSnr(m, c);
+
+            if (m.PositionsChecked > 0 && c.PositionMismatchStrength > 0) {
+                var unsupported = 1.0 - (double)m.PositionsRepeated / m.PositionsChecked;
+                j *= PenaltyFromFraction(unsupported, 0, c.PositionMismatchStrength, 0.5);
+            }
 
             // Plateau tie-breaker: blend in the unsaturating secondary score so that when the primary objective is
             // flat (J saturated at 1.0 over a region) the search still prefers more stars / lower σ. Applied ONLY on

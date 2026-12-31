@@ -18,12 +18,54 @@ using NINA.Joko.Plugins.HocusFocus.Utility;
 using NINA.Profile.Interfaces;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Logger = NINA.Core.Utility.Logger;
 
 namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
+
+    // All runs remain resident until the search finishes. Budget decoded pixels, including compressed inputs.
+    internal sealed class ReplayMemoryBudget {
+        // Raw/rendered images, float source and prepared matrices, plus per-frame overhead.
+        private const long BytesPerPixel = 16;
+        private long remaining;
+
+        internal ReplayMemoryBudget(long availableBytes) {
+            // Reserve a third for temporary detector buffers, other applications and the OS.
+            remaining = Math.Max(0, availableBytes) / 3 * 2;
+        }
+
+        internal static ReplayMemoryBudget ForBatch(int count) {
+            if (count < 2) {
+                return null;
+            }
+
+            var available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes - Environment.WorkingSet;
+            if (OperatingSystem.IsLinux()) {
+                try {
+                    var line = File.ReadLines("/proc/meminfo").FirstOrDefault(row => row.StartsWith("MemAvailable:"));
+                    if (line?.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [_, var value, ..]
+                        && long.TryParse(value, out var kib)) {
+                        available = Math.Min(available, kib * 1024);
+                    }
+                } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                    // The runtime memory limit still applies without procfs.
+                }
+            }
+
+            return new ReplayMemoryBudget(available);
+        }
+
+        internal void Reserve(long additionalPixels, int frameCount) {
+            if (additionalPixels > remaining / BytesPerPixel / frameCount) {
+                throw new InvalidOperationException("OptimizerMemoryLimit: Insufficient memory for the selected images. Select fewer runs.");
+            }
+
+            remaining -= additionalPixels * BytesPerPixel * frameCount;
+        }
+    }
 
     /// <summary>
     /// A loaded auto-focus run ready for optimization: the <see cref="Data"/> the optimizer evaluates, the
@@ -166,7 +208,13 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             LoadSavedRunAsync(attemptFolderPath, region, labels, progress, baselineOptionsOverride: null, token);
 
         /// <inheritdoc />
-        public async Task<LoadedRun> LoadSavedRunAsync(string attemptFolderPath, StarDetectionRegion region, IReadOnlyList<FrameLabels> labels, IProgress<RunLoadProgress> progress, IStarDetectionOptions baselineOptionsOverride, CancellationToken token) {
+        public Task<LoadedRun> LoadSavedRunAsync(string attemptFolderPath, StarDetectionRegion region, IReadOnlyList<FrameLabels> labels, IProgress<RunLoadProgress> progress, IStarDetectionOptions baselineOptionsOverride, CancellationToken token) =>
+            LoadSavedRunAsync(attemptFolderPath, region, labels, progress, baselineOptionsOverride, token, null);
+
+        internal async Task<LoadedRun> LoadSavedRunAsync(
+            string attemptFolderPath, StarDetectionRegion region, IReadOnlyList<FrameLabels> labels,
+            IProgress<RunLoadProgress> progress, IStarDetectionOptions baselineOptionsOverride,
+            CancellationToken token, ReplayMemoryBudget budget) {
             if (string.IsNullOrEmpty(attemptFolderPath)) {
                 throw new ArgumentException("attemptFolderPath is required", nameof(attemptFolderPath));
             }
@@ -184,10 +232,19 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
             var frames = new List<RunFrame>(attempt.SavedImages.Count);
             IRenderedImage firstImage = null;
             var totalImages = attempt.SavedImages.Count;
+            long reservedPixels = 0;
             var loadedCount = 0;
             foreach (var savedImage in attempt.SavedImages) {
                 token.ThrowIfCancellationRequested();
                 var rendered = await LoadRenderedImageAsync(savedImage, token).ConfigureAwait(false);
+                if (budget != null && rendered?.RawImageData?.Properties is { } dimensions) {
+                    var pixels = (long)dimensions.Width * dimensions.Height;
+                    if (pixels > reservedPixels) {
+                        budget.Reserve(pixels - reservedPixels, totalImages);
+                        reservedPixels = pixels;
+                    }
+                }
+
                 if (firstImage == null) {
                     firstImage = rendered;
                 }

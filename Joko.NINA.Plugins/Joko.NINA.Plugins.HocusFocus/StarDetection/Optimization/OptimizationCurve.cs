@@ -57,6 +57,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
 
         public AlglibHyperbolicFitting Fit { get; set; }
 
+        /// <summary>Detections checked across registered focus positions in this run and variant.</summary>
+        public int PositionsChecked { get; set; }
+
+        public int PositionsRepeated { get; set; }
+
         /// <summary>Accepted star count per frame for this variant's params (parallel to
         /// <see cref="FrameFocuserPositions"/>), from the representative run's evaluation. Used to show the
         /// per-frame star-count change between the optimized and feedback variants.</summary>

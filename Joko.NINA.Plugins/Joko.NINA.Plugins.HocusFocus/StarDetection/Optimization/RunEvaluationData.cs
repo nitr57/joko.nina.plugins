@@ -847,6 +847,11 @@ namespace NINA.Joko.Plugins.HocusFocus.StarDetection.Optimization {
                 }
             }
 
+            if (bestFit != null) {
+                (metrics.PositionsChecked, metrics.PositionsRepeated) =
+                    PositionConsistency.Measure(perFrame, frameIsRecovery, token);
+            }
+
             // 4. Labels (only when supplied): recall/precision per labeled position, averaged across them.
             ApplyLabelScores(metrics, perFrame);
 
